@@ -3,23 +3,70 @@ package nvd
 import (
 	"compress/gzip"
 	"context"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/fleetdm/fleet/v4/orbit/pkg/constant"
 	"github.com/fleetdm/fleet/v4/pkg/nettest"
 	"github.com/fleetdm/fleet/v4/server/fleet"
 	"github.com/fleetdm/fleet/v4/server/mock"
+	"github.com/fleetdm/fleet/v4/server/vulnerabilities/govulndb"
 	"github.com/fleetdm/fleet/v4/server/vulnerabilities/nvd/tools/cpedict"
-	"github.com/go-kit/log"
-	kitlog "github.com/go-kit/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// The Ghost theme-development extension shares its publisher/product tokens with
+// Ghost CMS, but does not contain the CMS server or its vulnerable endpoints.
+func TestGhostExtensionDoesNotMatchCMS(t *testing.T) {
+	const ghostEntries = `
+  <cpe-item name="cpe:/a:ghost:ghost:1.6.0">
+    <title xml:lang="en-US">Ghost CMS 1.6.0</title>
+    <cpe-23:cpe23-item name="cpe:2.3:a:ghost:ghost:1.6.0:*:*:*:*:*:*:*"/>
+  </cpe-item>
+  <cpe-item name="cpe:/a:ghost:ghost:1.6.0:~~~node.js~~">
+    <title xml:lang="en-US">Ghost CMS 1.6.0 for Node.js</title>
+    <cpe-23:cpe23-item name="cpe:2.3:a:ghost:ghost:1.6.0:*:*:*:*:node.js:*:*"/>
+  </cpe-item>
+`
+	items, err := cpedict.Decode(strings.NewReader(strings.Replace(XmlCPETestDict, "</cpe-list>", ghostEntries+"</cpe-list>", 1)))
+	require.NoError(t, err)
+	dbPath := filepath.Join(t.TempDir(), "cpe.sqlite")
+	require.NoError(t, GenerateCPEDB(dbPath, items.Items))
+	db, err := sqliteDB(dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	translations, err := loadCPETranslations(cpeTranslationsFilename)
+	require.NoError(t, err)
+	logger := slog.New(slog.DiscardHandler)
+
+	for _, editor := range []string{"vscode", "vscode_insiders", "cursor", "windsurf", "vscodium"} {
+		for _, version := range []string{"1.5.1", "1.6.0"} {
+			t.Run(editor+"/"+version, func(t *testing.T) {
+				cpe, err := CPEFromSoftware(t.Context(), logger, db, &fleet.Software{
+					Name: "tryghost.ghost", Source: "vscode_extensions",
+					Version: version, Vendor: "Ghost", ExtensionFor: editor,
+				}, translations, newRegexpCache(), nil)
+				require.NoError(t, err)
+				require.Empty(t, cpe, "the editor extension must not inherit Ghost CMS CVEs")
+			})
+		}
+	}
+
+	// The exception must not suppress real Ghost CMS installations.
+	cpe, err := CPEFromSoftware(t.Context(), logger, db, &fleet.Software{
+		Name: "ghost", Source: "npm_packages", Version: "1.6.0", Vendor: "Ghost",
+	}, translations, newRegexpCache(), nil)
+	require.NoError(t, err)
+	require.Equal(t, "cpe:2.3:a:ghost:ghost:1.6.0:*:*:*:*:node.js:*:*", cpe)
+}
 
 func TestCPEFromSoftware(t *testing.T) {
 	tempDir := t.TempDir()
@@ -38,18 +85,156 @@ func TestCPEFromSoftware(t *testing.T) {
 	reCache := newRegexpCache()
 
 	// checking a version that exists works
-	cpe, err := CPEFromSoftware(log.NewNopLogger(), db, &fleet.Software{Name: "Vendor Product-1.app", Version: "1.2.3", BundleIdentifier: "vendor", Source: "apps"}, nil, reCache)
+	cpe, err := CPEFromSoftware(t.Context(), slog.New(slog.DiscardHandler), db, &fleet.Software{Name: "Vendor Product-1.app", Version: "1.2.3", BundleIdentifier: "vendor", Source: "apps"}, nil, reCache, nil)
 	require.NoError(t, err)
 	require.Equal(t, "cpe:2.3:a:vendor:product-1:1.2.3:*:*:*:*:macos:*:*", cpe)
 
+	// software another analyzer matches gets no CPE
+	skip := []func(*fleet.Software) bool{
+		func(s *fleet.Software) bool { return s.Source == "programs" },
+		func(s *fleet.Software) bool { return s.Name == "Vendor Product-1.app" },
+	}
+	cpe, err = CPEFromSoftware(t.Context(), slog.New(slog.DiscardHandler), db, &fleet.Software{Name: "Vendor Product-1.app", Version: "1.2.3", BundleIdentifier: "vendor", Source: "apps"}, nil, reCache, skip)
+	require.NoError(t, err)
+	require.Empty(t, cpe)
+
 	// follows many deprecations
-	cpe, err = CPEFromSoftware(log.NewNopLogger(), db, &fleet.Software{Name: "Vendor2 Product2.app", Version: "0.3", BundleIdentifier: "vendor2", Source: "apps"}, nil, reCache)
+	cpe, err = CPEFromSoftware(t.Context(), slog.New(slog.DiscardHandler), db, &fleet.Software{Name: "Vendor2 Product2.app", Version: "0.3", BundleIdentifier: "vendor2", Source: "apps"}, nil, reCache, nil)
 	require.NoError(t, err)
 	require.Equal(t, "cpe:2.3:a:vendor2:product4:0.3:*:*:*:*:macos:*:*", cpe)
 
-	// Does not error on Unicode Names
-	_, err = CPEFromSoftware(log.NewNopLogger(), db, &fleet.Software{Name: "Девушка Фонарём", Version: "1.2.3", BundleIdentifier: "vendor", Source: "apps"}, nil, reCache)
+	// When multiple CPE candidates share the same product name and no vendor info
+	// is available, ORDER BY ensures deterministic results across runs.
+	for range 5 {
+		cpe, err = CPEFromSoftware(t.Context(), slog.New(slog.DiscardHandler), db, &fleet.Software{
+			Name: "Line", Version: "3.5.1", Source: "chrome_extensions",
+		}, nil, reCache, nil)
+		require.NoError(t, err)
+		require.Equal(t, "cpe:2.3:a:ge:line:3.5.1:*:*:*:*:chrome:*:*", cpe, "should be deterministic across runs")
+	}
+
+	// When vendor info is present and matches a CPE vendor, prefer that match.
+	cpe, err = CPEFromSoftware(t.Context(), slog.New(slog.DiscardHandler), db, &fleet.Software{
+		Name: "Line", Version: "4.3.1", Vendor: "linecorp inc", Source: "apps",
+	}, nil, reCache, nil)
 	require.NoError(t, err)
+	require.Equal(t, "cpe:2.3:a:linecorp:line:4.3.1:*:*:*:*:macos:*:*", cpe)
+
+	// Deprecated CPE: when the only matching CPE is deprecated, follows the deprecation
+	// chain to find the non-deprecated replacement.
+	cpe, err = CPEFromSoftware(t.Context(), slog.New(slog.DiscardHandler), db, &fleet.Software{
+		Name: "Widget", Version: "1.0", Vendor: "goodcorp inc", Source: "programs",
+	}, nil, reCache, nil)
+	require.NoError(t, err)
+	require.Equal(t, "cpe:2.3:a:goodcorp:correct_result:1.0:*:*:*:*:windows:*:*", cpe)
+
+	// Android apps are tagged with target_sw=android.
+	cpe, err = CPEFromSoftware(t.Context(), slog.New(slog.DiscardHandler), db, &fleet.Software{
+		Name: "Vendor Product-1", Version: "1.2.3", ApplicationID: new("com.vendor.product1"), Source: "android_apps",
+	}, nil, reCache, nil)
+	require.NoError(t, err)
+	require.Equal(t, "cpe:2.3:a:vendor:product-1:1.2.3:*:*:*:*:android:*:*", cpe)
+
+	// The Android OS package gets no CPE, even when its name matches one.
+	cpe, err = CPEFromSoftware(t.Context(), slog.New(slog.DiscardHandler), db, &fleet.Software{
+		Name: "Vendor Product-1", Version: "1.2.3", ApplicationID: new("android"), Source: "android_apps",
+	}, nil, reCache, nil)
+	require.NoError(t, err)
+	require.Empty(t, cpe)
+
+	// fleetd's renamed Installed apps entry gets no CPE; another app called "Fleet" still does.
+	cpe, err = CPEFromSoftware(t.Context(), slog.New(slog.DiscardHandler), db, &fleet.Software{
+		Name: "Fleet", Version: "1.64.0", Vendor: constant.AgentPublisher, Source: "programs",
+	}, nil, reCache, nil)
+	require.NoError(t, err)
+	require.Empty(t, cpe)
+	cpe, err = CPEFromSoftware(t.Context(), slog.New(slog.DiscardHandler), db, &fleet.Software{
+		Name: "Fleet", Version: "1.64.0", Vendor: "JetBrains s.r.o.", Source: "programs",
+	}, nil, reCache, nil)
+	require.NoError(t, err)
+	require.Equal(t, "cpe:2.3:a:jetbrains:fleet:1.64.0:*:*:*:*:windows:*:*", cpe)
+
+	// Does not error on Unicode Names
+	_, err = CPEFromSoftware(t.Context(), slog.New(slog.DiscardHandler), db, &fleet.Software{Name: "Девушка Фонарём", Version: "1.2.3", BundleIdentifier: "vendor", Source: "apps"}, nil, reCache, nil)
+	require.NoError(t, err)
+
+	// Does not error on names that sanitize to empty (e.g. only special characters)
+	_, err = CPEFromSoftware(t.Context(), slog.New(slog.DiscardHandler), db, &fleet.Software{Name: "[", Version: "1.2.3", BundleIdentifier: "vendor", Source: "apps"}, nil,
+		reCache, nil)
+	require.NoError(t, err)
+
+	// Does not error on names that sanitize to FTS5 reserved keywords (AND, OR, NOT).
+	// These names are composed of special characters surrounding a keyword, so after
+	// sanitizeMatch strips non-alphanumeric chars and quotes each token, the keyword
+	// becomes a quoted literal instead of an FTS5 operator.
+	ftsKeywordNames := []string{
+		"_OR_",       // sanitizes to `"OR"`
+		"(AND)",      // sanitizes to `"AND"`
+		"[NOT]",      // sanitizes to `"NOT"`
+		"--OR--",     // sanitizes to `"OR"`
+		"OR - Debug", // sanitizes to `"OR" "Debug"`
+		"foo - OR",   // sanitizes to `"foo" "OR"`
+	}
+	for _, name := range ftsKeywordNames {
+		_, err = CPEFromSoftware(
+			t.Context(), slog.New(slog.DiscardHandler), db,
+			&fleet.Software{Name: name, Version: "1.0", Source: "programs"}, nil, reCache, nil,
+		)
+		require.NoError(t, err, "software name %q should not cause FTS5 syntax error", name)
+	}
+
+	// Target_SW scoring: python_packages source should prefer python vendor over jenkins vendor
+	// when multiple CPE entries exist for the same product name.
+	cpe, err = CPEFromSoftware(t.Context(), slog.New(slog.DiscardHandler), db, &fleet.Software{
+		Name: "requests", Version: "2.31.0", Source: "python_packages",
+	}, nil, reCache, nil)
+	require.NoError(t, err)
+	require.Equal(t, "cpe:2.3:a:python:requests:2.31.0:*:*:*:*:python:*:*", cpe,
+		"python_packages should prefer python:requests (vendor contains 'python')")
+
+	// Target_SW scoring: npm_packages source should prefer openjsf vendor over checkpoint vendor
+	// when the CPE has target_sw=node.js matching the expected target_sw.
+	cpe, err = CPEFromSoftware(t.Context(), slog.New(slog.DiscardHandler), db, &fleet.Software{
+		Name: "express", Version: "4.18.0", Source: "npm_packages",
+	}, nil, reCache, nil)
+	require.NoError(t, err)
+	require.Equal(t, "cpe:2.3:a:openjsf:express:4.18.0:*:*:*:*:node.js:*:*", cpe,
+		"npm_packages should prefer openjsf:express with target_sw=node.js")
+
+	// Target_SW scoring with <product>_project fallback pattern.
+	// For duplicity from python_packages, neither vendor relates to Python ecosystem, but
+	// duplicity_project:duplicity follows the NVD "<product>_project" pattern for upstream CPEs.
+	cpe, err = CPEFromSoftware(t.Context(), slog.New(slog.DiscardHandler), db, &fleet.Software{
+		Name: "duplicity", Version: "0.8.0", Source: "python_packages",
+	}, nil, reCache, nil)
+	require.NoError(t, err)
+	require.Equal(t, "cpe:2.3:a:duplicity_project:duplicity:0.8.0:*:*:*:*:python:*:*", cpe,
+		"should prefer duplicity_project (upstream) over debian (distro-specific) using _project pattern")
+
+	// Target_SW scoring: deb_packages source should prefer debian vendor for duplicity
+	cpe, err = CPEFromSoftware(t.Context(), slog.New(slog.DiscardHandler), db, &fleet.Software{
+		Name: "duplicity", Version: "0.8.0", Source: "deb_packages",
+	}, nil, reCache, nil)
+	require.NoError(t, err)
+	require.Equal(t, "cpe:2.3:a:debian:duplicity:0.8.0:*:*:*:*:*:*:*", cpe,
+		"deb_packages duplicity should prefer debian:duplicity (vendor contains 'debian')")
+
+	// pacman packages have no vendor and no target_sw of their own, so candidates built for
+	// another platform (python, visual_studio_code, ...) lose to platform-neutral ones.
+	for _, tc := range []struct {
+		name, version, cpe string
+	}{
+		{"mesa", "25.3.1", "cpe:2.3:a:mesa3d:mesa:25.3.1:*:*:*:*:*:*:*"},
+		{"python", "3.13.7", "cpe:2.3:a:python:python:3.13.7:-:*:*:*:*:*:*"},
+		// A platform-specific candidate still matches when it is the only one.
+		{"uv", "0.9.0", "cpe:2.3:a:astral:uv:0.9.0:*:*:*:*:*:*:*"},
+	} {
+		cpe, err = CPEFromSoftware(t.Context(), slog.New(slog.DiscardHandler), db, &fleet.Software{
+			Name: tc.name, Version: tc.version, Release: "1", Source: "pacman_packages",
+		}, nil, reCache, nil)
+		require.NoError(t, err)
+		require.Equal(t, tc.cpe, cpe, tc.name)
+	}
 }
 
 func TestCPETranslations(t *testing.T) {
@@ -163,7 +348,7 @@ func TestCPETranslations(t *testing.T) {
 
 	for _, tc := range tt {
 		t.Run(tc.Name, func(t *testing.T) {
-			cpe, err := CPEFromSoftware(log.NewNopLogger(), db, tc.Software, tc.Translations, reCache)
+			cpe, err := CPEFromSoftware(t.Context(), slog.New(slog.DiscardHandler), db, tc.Software, tc.Translations, reCache, nil)
 			require.NoError(t, err)
 			require.Equal(t, tc.Expected, cpe)
 		})
@@ -192,22 +377,22 @@ func TestSyncCPEDatabase(t *testing.T) {
 		BundleIdentifier: "com.1password.1password",
 		Source:           "apps",
 	}
-	cpe, err := CPEFromSoftware(log.NewNopLogger(), db, software, nil, reCache)
+	cpe, err := CPEFromSoftware(t.Context(), slog.New(slog.DiscardHandler), db, software, nil, reCache, nil)
 	require.NoError(t, err)
 	require.Equal(t, "cpe:2.3:a:1password:1password:7.2.3:*:*:*:*:macos:*:*", cpe)
 
-	npmCPE, err := CPEFromSoftware(log.NewNopLogger(), db, &fleet.Software{Name: "Adaltas Mixme 0.4.0 for Node.js", Version: "0.4.0", Source: "npm_packages"}, nil, reCache)
+	npmCPE, err := CPEFromSoftware(t.Context(), slog.New(slog.DiscardHandler), db, &fleet.Software{Name: "Adaltas Mixme 0.4.0 for Node.js", Version: "0.4.0", Source: "npm_packages"}, nil, reCache, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "cpe:2.3:a:adaltas:mixme:0.4.0:*:*:*:*:node.js:*:*", npmCPE)
 
-	windowsCPE, err := CPEFromSoftware(log.NewNopLogger(), db, &fleet.Software{Name: "HP Storage Data Protector 8.0 for Windows 8", Version: "8.0", Source: "programs"}, nil, reCache)
+	windowsCPE, err := CPEFromSoftware(t.Context(), slog.New(slog.DiscardHandler), db, &fleet.Software{Name: "HP Storage Data Protector 8.0 for Windows 8", Version: "8.0", Source: "programs"}, nil, reCache, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "cpe:2.3:a:hp:storage_data_protector:8.0:*:*:*:*:windows:*:*", windowsCPE)
 
 	// but now we truncate to make sure searching for cpe fails
 	err = os.Truncate(dbPath, 0)
 	require.NoError(t, err)
-	_, err = CPEFromSoftware(log.NewNopLogger(), db, software, nil, reCache)
+	_, err = CPEFromSoftware(t.Context(), slog.New(slog.DiscardHandler), db, software, nil, reCache, nil)
 	require.Error(t, err)
 
 	// and we make the db older than the release
@@ -229,7 +414,7 @@ func TestSyncCPEDatabase(t *testing.T) {
 	require.NoError(t, err)
 	defer db.Close()
 
-	cpe, err = CPEFromSoftware(log.NewNopLogger(), db, software, nil, reCache)
+	cpe, err = CPEFromSoftware(t.Context(), slog.New(slog.DiscardHandler), db, software, nil, reCache, nil)
 	require.NoError(t, err)
 	require.Equal(t, "cpe:2.3:a:1password:1password:7.2.3:*:*:*:*:macos:*:*", cpe)
 
@@ -377,12 +562,48 @@ func TestTranslateSoftwareToCPE(t *testing.T) {
 	err = GenerateCPEDB(dbPath, items.Items)
 	require.NoError(t, err)
 
-	err = TranslateSoftwareToCPE(context.Background(), ds, tempDir, kitlog.NewNopLogger())
+	err = TranslateSoftwareToCPE(t.Context(), ds, tempDir, slog.New(slog.DiscardHandler), nil)
 	require.NoError(t, err)
 	assert.Equal(t, []string{
 		"cpe:2.3:a:vendor2:product4:0.3:*:*:*:*:macos:*:*",
 	}, cpes)
 	assert.True(t, iterator.closed)
+}
+
+// TestTranslateSoftwareToCPEExcludedSources tests that software from sources Fleet does not
+// scan for vulnerabilities with NVD never reaches the CPE translation step. Adobe plugins are
+// excluded because no CVE data source maps an Adobe CEP/UXP extension to a CVE, so any match
+// would be a false positive borrowed from the host Adobe application. Go binaries are matched
+// against the Go vulnerability database instead.
+func TestTranslateSoftwareToCPEExcludedSources(t *testing.T) {
+	tempDir := t.TempDir()
+
+	ds := new(mock.Store)
+
+	var excludedSources [][]string
+	ds.AllSoftwareIteratorFunc = func(ctx context.Context, q fleet.SoftwareIterQueryOptions) (fleet.SoftwareIterator, error) {
+		excludedSources = append(excludedSources, q.ExcludedSources)
+		return &fakeSoftwareIterator{}, nil
+	}
+
+	items, err := cpedict.Decode(strings.NewReader(XmlCPETestDict))
+	require.NoError(t, err)
+
+	dbPath := filepath.Join(tempDir, "cpe.sqlite")
+	err = GenerateCPEDB(dbPath, items.Items)
+	require.NoError(t, err)
+
+	err = TranslateSoftwareToCPE(t.Context(), ds, tempDir, slog.New(slog.DiscardHandler), nil)
+	require.NoError(t, err)
+
+	require.NotEmpty(t, excludedSources)
+	require.Contains(t, excludedSources[0], "adobe_plugins")
+	require.Contains(t, excludedSources[0], "ios_apps")
+	require.Contains(t, excludedSources[0], "ipados_apps")
+	require.Contains(t, excludedSources[0], "go_binaries")
+	require.Contains(t, excludedSources[0], "ai_clis")
+	require.Contains(t, excludedSources[0], "mcp_servers")
+	require.Contains(t, excludedSources[0], "ai_skills")
 }
 
 // TestTranslateSoftwareToCPEIgnoreEmptyVersion tests that TranslateSoftwareToCPE ignores
@@ -426,7 +647,7 @@ func TestTranslateSoftwareToCPEIgnoreEmptyVersion(t *testing.T) {
 	err = GenerateCPEDB(dbPath, items.Items)
 	require.NoError(t, err)
 
-	err = TranslateSoftwareToCPE(context.Background(), ds, tempDir, kitlog.NewNopLogger())
+	err = TranslateSoftwareToCPE(t.Context(), ds, tempDir, slog.New(slog.DiscardHandler), nil)
 	require.NoError(t, err)
 	require.True(t, ds.DeleteSoftwareCPEsFuncInvoked)
 }
@@ -492,25 +713,92 @@ func TestCPEFromSoftwareIntegration(t *testing.T) {
 	testCases := []struct {
 		software fleet.Software
 		cpe      string
-	}{ /*
-			{ // See #29570
-					software: fleet.Software{
-						Name:             "Adobe Acrobat Reader DC.app",
-						Source:           "apps",
-						Version:          "22.002.20191",
-						Vendor:           "",
-						BundleIdentifier: "com.adobe.Reader",
-					},
-					cpe: "cpe:2.3:a:adobe:acrobat_reader_dc:22.002.20191:*:*:*:*:macos:*:*",
-				},
-		*/{
+	}{
+		// This should work but there are no CPE entries in the database despite CVE-2024-25659 existing, using
+		// the following cpe_translations changes:
+		/*
+		  {
+		    "software": {
+		      "bundle_identifier": ["/^TNMS_/"],
+		      "source": ["apps"]
+		    },
+		    "filter": {
+		      "product": ["nokia"],
+		      "vendor": ["transcend_network_management_system"]
+		    }
+		  },
+		*/
+		/*{
+			software: fleet.Software{
+				Name:             "TNMS",
+				BundleIdentifier: "TNMS_19.10.3",
+				Source:           "apps",
+				Version:          "19.10.3",
+			},
+			cpe: "cpe:2.3:a:nokia:transcend_network_management_system:19.10.3:*:*:*:*:macos:*:*",
+		},*/
+		{
+			software: fleet.Software{
+				Name:             "Oracle SQLDeveloper",
+				BundleIdentifier: "com.oracle.SQLDeveloper",
+				Source:           "apps",
+				Version:          "24.3.1",
+			},
+			cpe: "cpe:2.3:a:oracle:sql_developer:24.3.1:*:*:*:*:macos:*:*",
+		},
+		{
+			software: fleet.Software{
+				Name:             "Poly Lens Desktop",
+				BundleIdentifier: "com.poly.lens.legacyhost.app",
+				Source:           "apps",
+			},
+			cpe: "cpe:2.3:a:poly:lens:*:*:*:*:*:macos:*:*",
+		},
+		{
+			software: fleet.Software{
+				Name:             "BlueStacksMIM",
+				BundleIdentifier: "com.now.gg.BlueStacksMIM",
+				Source:           "apps",
+				Version:          "4.100.1",
+			},
+			cpe: "cpe:2.3:a:bluestacks:bluestacks:4.100.1:*:*:*:*:macos:*:*",
+		},
+		{
+			software: fleet.Software{
+				Name:             "Adobe Acrobat Reader DC.app",
+				Source:           "apps",
+				Version:          "22.002.20191",
+				Vendor:           "",
+				BundleIdentifier: "com.adobe.Reader",
+			},
+			cpe: "cpe:2.3:a:adobe:acrobat_reader_dc:22.002.20191:*:*:*:*:macos:*:*",
+		},
+		{
 			software: fleet.Software{
 				Name:             "Adobe Lightroom.app",
 				Source:           "apps",
 				Version:          "5.5",
 				Vendor:           "",
 				BundleIdentifier: "com.adobe.mas.lightroomCC",
-			}, cpe: "cpe:2.3:a:adobe:lightroom:5.5:*:*:*:*:macos:*:*",
+			}, cpe: "cpe:2.3:a:adobe:lightroom:5.5:*:*:*:desktop:macos:*:*",
+		},
+		{
+			// NVD distinguishes Lightroom from Lightroom Classic only by sw_edition, so without an
+			// explicit edition each app would match the other's CVEs.
+			software: fleet.Software{
+				Name:             "Adobe Lightroom.app",
+				Source:           "apps",
+				Version:          "9.5",
+				BundleIdentifier: "com.adobe.lightroomCC",
+			}, cpe: "cpe:2.3:a:adobe:lightroom:9.5:*:*:*:desktop:macos:*:*",
+		},
+		{
+			software: fleet.Software{
+				Name:             "Adobe Lightroom Classic.app",
+				Source:           "apps",
+				Version:          "15.4.1",
+				BundleIdentifier: "com.adobe.LightroomClassicCC7",
+			}, cpe: "cpe:2.3:a:adobe:lightroom:15.4.1:*:*:*:classic:macos:*:*",
 		},
 		{
 			software: fleet.Software{
@@ -521,6 +809,16 @@ func TestCPEFromSoftwareIntegration(t *testing.T) {
 				BundleIdentifier: "com.apple.finder",
 			}, cpe: "cpe:2.3:a:apple:finder:12.5:*:*:*:*:macos:*:*",
 		},
+		{ // Make sure we generate the expected CPE so we can match it downstream and drop the false negative vulns
+			software: fleet.Software{
+				Name:             "Dota 2",
+				Source:           "apps",
+				Version:          "1.0", // default version; on ingestion it's actually blank
+				Vendor:           "",
+				BundleIdentifier: "",
+			},
+			cpe: "cpe:2.3:a:valvesoftware:dota_2:1.0:*:*:*:*:macos:*:*",
+		},
 		{
 			software: fleet.Software{
 				Name:             "Firefox.app",
@@ -528,6 +826,16 @@ func TestCPEFromSoftwareIntegration(t *testing.T) {
 				Version:          "105.0.1",
 				Vendor:           "",
 				BundleIdentifier: "org.mozilla.firefox",
+			}, cpe: "cpe:2.3:a:mozilla:firefox:105.0.1:*:*:*:*:macos:*:*",
+		},
+		{ // Firefox Developer Edition tracks standard Firefox; its bundle's product
+			// token isn't a real NVD product, so a translation maps it to mozilla:firefox (#48689).
+			software: fleet.Software{
+				Name:             "Firefox Developer Edition.app",
+				Source:           "apps",
+				Version:          "105.0.1",
+				Vendor:           "",
+				BundleIdentifier: "org.mozilla.firefoxdeveloperedition",
 			}, cpe: "cpe:2.3:a:mozilla:firefox:105.0.1:*:*:*:*:macos:*:*",
 		},
 		{
@@ -826,7 +1134,7 @@ func TestCPEFromSoftwareIntegration(t *testing.T) {
 				Version:          "2.37.1",
 				Vendor:           "The Git Development Community",
 				BundleIdentifier: "",
-			}, cpe: "cpe:2.3:a:git-scm:git:2.37.1:*:*:*:*:windows:*:*",
+			}, cpe: "cpe:2.3:a:git:git:2.37.1:*:*:*:*:windows:*:*",
 		},
 		{
 			software: fleet.Software{
@@ -971,6 +1279,13 @@ func TestCPEFromSoftwareIntegration(t *testing.T) {
 		},
 		{
 			software: fleet.Software{
+				Name:    "brotli",
+				Source:  "homebrew_packages",
+				Version: "1.2.1",
+			}, cpe: "cpe:2.3:a:google:brotli:1.2.1:*:*:*:*:macos:*:*",
+		},
+		{
+			software: fleet.Software{
 				Name:             "click",
 				Source:           "python_packages",
 				Version:          "8.0.3",
@@ -1003,7 +1318,16 @@ func TestCPEFromSoftwareIntegration(t *testing.T) {
 				Version:          "0.8.21",
 				Vendor:           "",
 				BundleIdentifier: "",
-			}, cpe: "cpe:2.3:a:debian:duplicity:0.8.21:*:*:*:*:python:*:*",
+			}, cpe: "cpe:2.3:a:duplicity_project:duplicity:0.8.21:*:*:*:*:python:*:*",
+		},
+		{
+			software: fleet.Software{
+				Name:             "duplicity",
+				Source:           "deb_packages",
+				Version:          "0.8.21",
+				Vendor:           "",
+				BundleIdentifier: "",
+			}, cpe: "cpe:2.3:a:debian:duplicity:0.8.21:*:*:*:*:*:*:*",
 		},
 		{
 			software: fleet.Software{
@@ -1174,7 +1498,7 @@ func TestCPEFromSoftwareIntegration(t *testing.T) {
 				Version:          "3.12.4",
 				Vendor:           "",
 				BundleIdentifier: "",
-			}, cpe: "cpe:2.3:a:google:protobuf:3.12.4:*:*:*:*:python:*:*",
+			}, cpe: "cpe:2.3:a:golang:protobuf:3.12.4:*:*:*:*:python:*:*",
 		},
 		{
 			software: fleet.Software{
@@ -1201,7 +1525,7 @@ func TestCPEFromSoftwareIntegration(t *testing.T) {
 				Version:          "2.3.0+ubuntu2.1",
 				Vendor:           "",
 				BundleIdentifier: "",
-			}, cpe: "cpe:2.3:a:ubuntu:python-apt:2.3.0.ubuntu2.1:*:*:*:*:python:*:*",
+			}, cpe: "cpe:2.3:a:debian:python-apt:2.3.0.ubuntu2.1:*:*:*:*:python:*:*",
 		},
 		{
 			software: fleet.Software{
@@ -1257,16 +1581,15 @@ func TestCPEFromSoftwareIntegration(t *testing.T) {
 				BundleIdentifier: "",
 			}, cpe: "cpe:2.3:a:python:setuptools:63.2.0:*:*:*:*:python:*:*",
 		},
-		// FIXME: https://github.com/fleetdm/fleet/issues/28490
-		// {
-		// 	software: fleet.Software{
-		// 		Name:             "urllib3",
-		// 		Source:           "python_packages",
-		// 		Version:          "1.26.5",
-		// 		Vendor:           "",
-		// 		BundleIdentifier: "",
-		// 	}, cpe: "cpe:2.3:a:python:urllib3:1.26.5:*:*:*:*:python:*:*",
-		// },
+		{
+			software: fleet.Software{
+				Name:             "urllib3",
+				Source:           "python_packages",
+				Version:          "1.26.5",
+				Vendor:           "",
+				BundleIdentifier: "",
+			}, cpe: "cpe:2.3:a:python:urllib3:1.26.5:*:*:*:*:python:*:*",
+		},
 		{
 			software: fleet.Software{
 				Name:             "UTM.app",
@@ -1314,7 +1637,7 @@ func TestCPEFromSoftwareIntegration(t *testing.T) {
 				Source:           "apps",
 				Version:          "4.7.1",
 				BundleIdentifier: "com.docker.docker",
-			}, cpe: "cpe:2.3:a:docker:docker_desktop:4.7.1:*:*:*:*:macos:*:*",
+			}, cpe: "cpe:2.3:a:docker:desktop:4.7.1:*:*:*:*:macos:*:*",
 		},
 		{
 			software: fleet.Software{
@@ -1322,7 +1645,7 @@ func TestCPEFromSoftwareIntegration(t *testing.T) {
 				Source:           "apps",
 				Version:          "4.16.2",
 				BundleIdentifier: "com.electron.dockerdesktop",
-			}, cpe: "cpe:2.3:a:docker:docker_desktop:4.16.2:*:*:*:*:macos:*:*",
+			}, cpe: "cpe:2.3:a:docker:desktop:4.16.2:*:*:*:*:macos:*:*",
 		},
 		{
 			software: fleet.Software{
@@ -1330,7 +1653,7 @@ func TestCPEFromSoftwareIntegration(t *testing.T) {
 				Source:           "apps",
 				Version:          "3.5.0",
 				BundleIdentifier: "com.electron.docker-frontend",
-			}, cpe: "cpe:2.3:a:docker:docker_desktop:3.5.0:*:*:*:*:macos:*:*",
+			}, cpe: "cpe:2.3:a:docker:desktop:3.5.0:*:*:*:*:macos:*:*",
 		},
 		// 2023-03-06: there are no entries for the docker python package at the NVD dataset.
 		{
@@ -1346,6 +1669,21 @@ func TestCPEFromSoftwareIntegration(t *testing.T) {
 				Name:    "jira",
 				Source:  "python_packages",
 				Version: "3.8.0",
+			}, cpe: "",
+		},
+		// 2026-09-28: there are no entries for the bash python package at the NVD dataset, only GNU bash.
+		{
+			software: fleet.Software{
+				Name:    "bash",
+				Source:  "python_packages",
+				Version: "0.6",
+			}, cpe: "",
+		},
+		{
+			software: fleet.Software{
+				Name:    "python3-bash",
+				Source:  "python_packages",
+				Version: "0.6",
 			}, cpe: "",
 		},
 		{ // checks vendor/product matching based on bundle name, including EAPs
@@ -1443,6 +1781,17 @@ func TestCPEFromSoftwareIntegration(t *testing.T) {
 				Vendor:  "Microsoft",
 			},
 			cpe: "cpe:2.3:a:microsoft:python_extension:2024.2.1:*:*:*:*:visual_studio_code:*:*",
+		},
+		{
+			// Without a translation, the Live Server extension didn't match ritwickdey:live_server,
+			// so its CVEs (like CVE-2025-65717) were never reported.
+			software: fleet.Software{
+				Name:    "ritwickdey.liveserver",
+				Source:  "vscode_extensions",
+				Version: "5.7.10",
+				Vendor:  "Ritwick Dey",
+			},
+			cpe: "cpe:2.3:a:ritwickdey:live_server:5.7.10:*:*:*:*:visual_studio_code:*:*",
 		},
 		{
 			software: fleet.Software{
@@ -1666,6 +2015,18 @@ func TestCPEFromSoftwareIntegration(t *testing.T) {
 			cpe: `cpe:2.3:a:github:pull_requests_and_issues:0.82.0:*:*:*:*:visual_studio_code:*:*`,
 		},
 		{
+			// Running SELECT * FROM cpe_2 WHERE target_sw LIKE '%visual_studio_code%' AND product LIKE
+			// '%go%’; on the CPE sqlite db from NVD returned no rows containing "golang.go", or even “go”
+			// at all, indicating as of 10/3/25 there are no known CVEs in this extension, meaning
+			// it’s safe to skip matching this SW name to avoid the very broad match glob,
+			// cpe:2.3:a:golang:go:*:*:*:*:*:*:*:*, provided by NVD
+			software: fleet.Software{
+				Name:    "golang.go",
+				Source:  "vscode_extensions",
+				Version: "0.50.0",
+			}, cpe: "",
+		},
+		{
 			software: fleet.Software{
 				Name:             "Google Chrome Helper.app",
 				Source:           "apps",
@@ -1705,7 +2066,7 @@ func TestCPEFromSoftwareIntegration(t *testing.T) {
 				Version: "3.9.18_2",
 				Vendor:  "",
 			},
-			cpe: `cpe:2.3:a:python:python:3.9.18_2:-:*:*:*:macos:*:*`,
+			cpe: `cpe:2.3:a:microsoft:python:3.9.18_2:*:*:*:*:macos:*:*`,
 		},
 		{
 			software: fleet.Software{
@@ -1742,6 +2103,26 @@ func TestCPEFromSoftwareIntegration(t *testing.T) {
 				Vendor:           "",
 				BundleIdentifier: "",
 			}, cpe: "cpe:2.3:a:github:cli:2.61.0:*:*:*:*:macos:*:*",
+		},
+		{
+			software: fleet.Software{
+				Name:             "vault",
+				Source:           "homebrew_packages",
+				Version:          "1.4.0",
+				Vendor:           "",
+				BundleIdentifier: "",
+			}, cpe: "cpe:2.3:a:hashicorp:vault:1.4.0:*:*:*:*:macos:*:*",
+		},
+		{
+			// Without a translation, Homebrew's "openvpn" formula matched aviatrix:openvpn (the
+			// Aviatrix VPN Client) instead of openvpn:openvpn.
+			software: fleet.Software{
+				Name:             "openvpn",
+				Source:           "homebrew_packages",
+				Version:          "2.6.13",
+				Vendor:           "",
+				BundleIdentifier: "",
+			}, cpe: "cpe:2.3:a:openvpn:openvpn:2.6.13:*:*:*:*:macos:*:*",
 		},
 		{
 			software: fleet.Software{
@@ -1801,6 +2182,336 @@ func TestCPEFromSoftwareIntegration(t *testing.T) {
 			},
 			cpe: "cpe:2.3:a:minio:minio:2020-03-10T00-00-00Z:*:*:*:*:macos:*:*",
 		},
+		{
+			software: fleet.Software{
+				Name:    "dify",
+				Source:  "npm_packages",
+				Version: "0.11.0",
+			},
+			cpe: "cpe:2.3:a:langgenius:dify:0.11.0:*:*:*:*:node.js:*:*",
+		},
+		{
+			software: fleet.Software{
+				Name:    "undici",
+				Source:  "npm_packages",
+				Version: "5.22.1",
+			},
+			cpe: "cpe:2.3:a:nodejs:undici:5.22.1:*:*:*:*:node.js:*:*",
+		},
+		{
+			software: fleet.Software{
+				Name:    "vite",
+				Source:  "npm_packages",
+				Version: "4.3.9",
+			},
+			cpe: "cpe:2.3:a:vitejs:vite:4.3.9:*:*:*:*:node.js:*:*",
+		},
+		{
+			software: fleet.Software{
+				Name:    "directus",
+				Source:  "npm_packages",
+				Version: "9.12.2",
+			},
+			cpe: "cpe:2.3:a:monospace:directus:9.12.2:*:*:*:*:node.js:*:*",
+		},
+		{
+			software: fleet.Software{
+				Name:    "@anthropic-ai/claude-code",
+				Source:  "npm_packages",
+				Version: "1.0.61",
+			},
+			cpe: "cpe:2.3:a:anthropic:claude_code:1.0.61:*:*:*:*:node.js:*:*",
+		},
+		{
+			software: fleet.Software{
+				Name:    "claude-code",
+				Source:  "homebrew_packages",
+				Version: "2.0.0",
+			},
+			cpe: "cpe:2.3:a:anthropic:claude_code:2.0.0:*:*:*:*:macos:*:*",
+		},
+		{
+			software: fleet.Software{
+				Name:    "cline",
+				Source:  "npm_packages",
+				Version: "3.0.29",
+			},
+			cpe: "cpe:2.3:a:cline:cline:3.0.29:*:*:*:*:node.js:*:*",
+		},
+		{
+			software: fleet.Software{
+				Name:             "iTerm2",
+				Source:           "apps",
+				Version:          "3.5.14",
+				BundleIdentifier: "com.googlecode.iterm2",
+			},
+			cpe: "cpe:2.3:a:iterm2:iterm2:3.5.14:*:*:*:*:macos:*:*",
+		},
+		{
+			software: fleet.Software{
+				Name:             "iTerm2ImportStatus",
+				Source:           "apps",
+				Version:          "1.0",
+				BundleIdentifier: "com.googlecode.iterm2.iTerm2ImportStatus",
+			},
+			cpe: "", // Skip iTerm2ImportStatus since it is part of iTerm2 and doesn't have its own cpe
+		},
+		{
+			software: fleet.Software{
+				Name:    "Firefox.app",
+				Source:  "apps",
+				Version: "137.0.2",
+			},
+			cpe: "cpe:2.3:a:mozilla:firefox:137.0.2:*:*:*:*:macos:*:*",
+		},
+		{
+			software: fleet.Software{
+				Name:    "Firefox ESR.app",
+				Source:  "apps",
+				Version: "128.14.0",
+			},
+			cpe: "cpe:2.3:a:mozilla:firefox:128.14.0:*:*:*:esr:macos:*:*",
+		},
+		{
+			software: fleet.Software{
+				Name:    "Firefox",
+				Source:  "apps",
+				Version: "137.0.2",
+			},
+			cpe: "cpe:2.3:a:mozilla:firefox:137.0.2:*:*:*:*:macos:*:*",
+		},
+		{
+			software: fleet.Software{
+				Name:    "Firefox ESR",
+				Source:  "apps",
+				Version: "128.14.0",
+			},
+			cpe: "cpe:2.3:a:mozilla:firefox:128.14.0:*:*:*:esr:macos:*:*",
+		},
+		{
+			// confirmed that as of Oct. 6 '25 there is no CPE and therefore no CVEs for this software in
+			// the NVD db, so safe to skip checking for one
+			software: fleet.Software{
+				Name:             "Logi Bolt",
+				BundleIdentifier: "com.logi.bolt.app",
+				Source:           "apps",
+				Version:          "1.2",
+			},
+			cpe: "",
+		},
+		{
+			software: fleet.Software{
+				Name:    "Snyk Security - Code, Open Source, Container, IaC Configurations",
+				Source:  "jetbrains_plugins",
+				Version: "2.4.9",
+			},
+			cpe: "cpe:2.3:a:snyk:snyk_security:2.4.9:*:*:*:*:intellij:*:*",
+		},
+		{
+			// The Linear desktop app has no CPE of its own. Without a translation it matched
+			// linear:linear, the "Linear" WordPress plugin, and inherited its CVEs
+			// (CVE-2024-12496, CVE-2024-13709).
+			software: fleet.Software{
+				Name:             "Linear.app",
+				BundleIdentifier: "com.linear",
+				Source:           "apps",
+				Version:          "1.32.7",
+			},
+			cpe: "",
+		},
+		{
+			// The Homebrew "mako" formula is the makojs web bundler, which has no CPE of its own.
+			// Without a translation it matched sqlalchemy:mako, the Python template library.
+			software: fleet.Software{
+				Name:    "mako",
+				Source:  "homebrew_packages",
+				Version: "0.11.15",
+			},
+			cpe: "",
+		},
+		{
+			software: fleet.Software{
+				Name:    "mako",
+				Source:  "python_packages",
+				Version: "1.3.10",
+			},
+			cpe: "cpe:2.3:a:sqlalchemy:mako:1.3.10:*:*:*:*:python:*:*",
+		},
+		{
+			// The "omni" formula from the exploreomni tap is the Omni Analytics CLI, which has no CPE
+			// of its own. Without a translation it matched siderolabs:omni (Sidero Omni), whose CLI
+			// ships in Homebrew as "omnictl".
+			software: fleet.Software{
+				Name:    "omni",
+				Source:  "homebrew_packages",
+				Version: "1.0.0",
+			},
+			cpe: "",
+		},
+		{
+			// The Homebrew "codex" formula is the OpenAI Codex CLI, which has no CPE of its own.
+			// Without a translation it matched codexnotes:codex, a notes app, and inherited its
+			// CVEs (CVE-2021-43635).
+			software: fleet.Software{
+				Name:    "codex",
+				Source:  "homebrew_packages",
+				Version: "0.165.0",
+			},
+			cpe: "",
+		},
+		{
+			// On Windows the Linear desktop app is a program named "Linear <version>" from
+			// Linear Orbit, Inc. Like the macOS app above, it has no CPE of its own and must not
+			// match linear:linear, the "Linear" WordPress plugin.
+			software: fleet.Software{
+				Name:    "Linear 1.32.8",
+				Source:  "programs",
+				Version: "1.32.8",
+				Vendor:  "Linear Orbit, Inc.",
+			},
+			cpe: "",
+		},
+		{
+			// teamcity-cli installs as "teamcity" via the JetBrains Homebrew tap, but it is a
+			// separate product from the TeamCity CI server and has no CPE of its own, so it must
+			// not inherit the server's vulnerabilities.
+			software: fleet.Software{
+				Name:    "teamcity",
+				Source:  "homebrew_packages",
+				Version: "1.2.1",
+			},
+			cpe: "",
+		},
+		{
+			// "ninja" is the ninja-build tool, which has no CPE of its own. Without a translation it
+			// matched itrsgroup:ninja (ITRS monitor-ninja) and inherited its CVEs (CVE-2021-4336).
+			software: fleet.Software{Name: "ninja", Source: "homebrew_packages", Version: "1.13.2"},
+			cpe:      "",
+		},
+		{
+			software: fleet.Software{Name: "ninja", Source: "python_packages", Version: "1.13.0"},
+			cpe:      "",
+		},
+		{
+			software: fleet.Software{Name: "ninja", Source: "pacman_packages", Version: "1.13.0", Release: "1"},
+			cpe:      "",
+		},
+		{
+			software: fleet.Software{Name: "ninja", Source: "chocolatey_packages", Version: "1.13.0"},
+			cpe:      "",
+		},
+		{
+			software: fleet.Software{
+				Name:          "VLC",
+				ApplicationID: new("org.videolan.vlc"),
+				Source:        "android_apps",
+				Version:       "3.6.5",
+			},
+			cpe: "cpe:2.3:a:videolan:vlc:3.6.5:*:*:*:*:android:*:*",
+		},
+		{
+			software: fleet.Software{
+				Name:          "Chrome",
+				ApplicationID: new("com.android.chrome"),
+				Source:        "android_apps",
+				Version:       "155.0.8059.81",
+			},
+			cpe: "cpe:2.3:a:google:chrome:155.0.8059.81:*:*:*:*:android:*:*",
+		},
+		{
+			// The Android OS package; OS vulnerabilities come from the Android OSV artifacts.
+			software: fleet.Software{
+				Name:          "Android System",
+				ApplicationID: new("android"),
+				Source:        "android_apps",
+				Version:       "16",
+			},
+			cpe: "",
+		},
+		{
+			// The OneDrive Photos add-on is listed in Windows programs as "Photos" (Microsoft
+			// Corporation, version 26.x). It is not the Windows Photos app, which is a Store app and
+			// never appears in programs, and its 26.x version sorts below the 2022.x ranges of
+			// microsoft:photos CVEs such as CVE-2022-30168.
+			software: fleet.Software{
+				Name:    "Photos",
+				Source:  "programs",
+				Vendor:  "Microsoft Corporation",
+				Version: "26.204.1019.0007",
+			},
+			cpe: "",
+		},
+		{
+			// The skip only applies to the exact "Photos" name.
+			software: fleet.Software{
+				Name:    "Microsoft Photos",
+				Source:  "programs",
+				Vendor:  "Microsoft Corporation",
+				Version: "2026.11090.22001.0",
+			},
+			cpe: "cpe:2.3:a:microsoft:photos:2026.11090.22001.0:*:*:*:*:windows:*:*",
+		},
+		// Go toolchain installs are matched against the Go vulnerability database. By name they
+		// match ecies:go, an unrelated library.
+		{
+			software: fleet.Software{Name: "go", Source: "homebrew_packages", Version: "1.24.9"},
+			cpe:      "",
+		},
+		{
+			software: fleet.Software{Name: "go@1.24", Source: "homebrew_packages", Version: "1.24.9"},
+			cpe:      "",
+		},
+		{
+			software: fleet.Software{Name: "go", Source: "pacman_packages", Version: "1.24.9", Release: "1"},
+			cpe:      "",
+		},
+		// pacman packages that share a name with a Python, Node.js or VS Code project.
+		{
+			software: fleet.Software{Name: "mesa", Source: "pacman_packages", Version: "25.3.1", Release: "1"},
+			cpe:      "cpe:2.3:a:mesa3d:mesa:25.3.1:*:*:*:*:*:*:*",
+		},
+		{
+			// GStreamer's ORC compiler, not Apache ORC.
+			software: fleet.Software{Name: "orc", Source: "pacman_packages", Version: "0.4.41", Release: "1"},
+			cpe:      "cpe:2.3:a:gstreamer:orc:0.4.41:*:*:*:*:*:*:*",
+		},
+		{
+			// GNOME libnotify has no CPE; the only libnotify entry is the Node.js module.
+			software: fleet.Software{Name: "libnotify", Source: "pacman_packages", Version: "0.8.7", Release: "1"},
+			cpe:      "",
+		},
+		{
+			software: fleet.Software{Name: "python", Source: "pacman_packages", Version: "3.13.7", Release: "1"},
+			cpe:      "cpe:2.3:a:python:python:3.13.7:-:*:*:*:*:*:*",
+		},
+		{
+			software: fleet.Software{Name: "vim", Source: "pacman_packages", Version: "9.1.1000", Release: "1"},
+			cpe:      "cpe:2.3:a:vim:vim:9.1.1000:*:*:*:*:*:*:*",
+		},
+		{
+			software: fleet.Software{Name: "uv", Source: "pacman_packages", Version: "0.9.0", Release: "1"},
+			cpe:      "cpe:2.3:a:astral:uv:0.9.0:*:*:*:*:*:*:*",
+		},
+		{
+			software: fleet.Software{Name: "python-requests", Source: "pacman_packages", Version: "2.32.5", Release: "1"},
+			cpe:      "cpe:2.3:a:python:requests:2.32.5:*:*:*:*:*:*:*",
+		},
+		{
+			// Google's compression library, not the Java port (dain) or the PHP library (knplabs).
+			software: fleet.Software{Name: "snappy", Source: "pacman_packages", Version: "1.2.2", Release: "1"},
+			cpe:      "cpe:2.3:a:google:snappy:1.2.2:*:*:*:*:*:*:*",
+		},
+		{
+			// The Unicorn CPU emulator, whose CPE product is unicorn_engine; by name it matched
+			// the W3C Unicorn validator.
+			software: fleet.Software{Name: "unicorn", Source: "pacman_packages", Version: "2.1.4", Release: "2"},
+			cpe:      "cpe:2.3:a:unicorn-engine:unicorn_engine:2.1.4:*:*:*:*:*:*:*",
+		},
+		{
+			// Cloudflare's CLI, whose only CPE entries are node.js-targeted.
+			software: fleet.Software{Name: "wrangler", Source: "pacman_packages", Version: "4.156.0", Release: "1"},
+			cpe:      "cpe:2.3:a:cloudflare:wrangler:4.156.0:*:*:*:*:*:*:*",
+		},
 	}
 
 	// NVD_TEST_CPEDB_PATH can be used to speed up development (sync cpe.sqlite only once).
@@ -1825,11 +2536,65 @@ func TestCPEFromSoftwareIntegration(t *testing.T) {
 
 	reCache := newRegexpCache()
 
+	toolchains, err := govulndb.NewToolchainRules(govulndb.PublishedToolchainInstalls())
+	require.NoError(t, err)
+	skip := []func(*fleet.Software) bool{toolchains.IsToolchainInstall}
+
 	for _, tt := range testCases {
 		tt := tt
-		cpe, err := CPEFromSoftware(log.NewNopLogger(), db, &tt.software, cpeTranslations, reCache)
+		cpe, err := CPEFromSoftware(t.Context(), slog.New(slog.DiscardHandler), db, &tt.software, cpeTranslations, reCache, skip)
+
+		translation, okT, _ := cpeTranslations.Translate(reCache, &tt.software)
+		if okT {
+			if len(translation.SWEdition) == 0 || translation.SWEdition[0] == "" {
+				re := regexp.MustCompile(`\*:[^*]+:[^*]+:\*:\*$`)
+				assert.False(t, re.MatchString(cpe), "did not expect sw_edition for:"+cpe)
+			}
+		}
+
 		require.NoError(t, err)
 		assert.Equal(t, tt.cpe, cpe, tt.software.Name)
+	}
+}
+
+func TestCPEVendorMatchesSoftware(t *testing.T) {
+	tests := []struct {
+		name           string
+		cpeVendor      string
+		softwareVendor string
+		want           bool
+	}{
+		{
+			name:           "CPE vendor appears in software vendor",
+			cpeVendor:      "linecorp",
+			softwareVendor: "linecorp inc",
+			want:           true,
+		},
+		{
+			name:           "CPE vendor does not appear in software vendor",
+			cpeVendor:      "ge",
+			softwareVendor: "linecorp inc",
+			want:           false,
+		},
+		{
+			name:           "software vendor is empty",
+			cpeVendor:      "linecorp",
+			softwareVendor: "",
+			want:           false,
+		},
+		{
+			name:           "CPE vendor appears in software vendor case-insensitive",
+			cpeVendor:      "python",
+			softwareVendor: "Python Software Foundation",
+			want:           true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			item := &IndexedCPEItem{Vendor: tt.cpeVendor}
+			sw := &fleet.Software{Vendor: tt.softwareVendor}
+			assert.Equal(t, tt.want, cpeVendorMatchesSoftware(item, sw))
+		})
 	}
 }
 
@@ -1966,6 +2731,41 @@ func TestMutateSoftware(t *testing.T) {
 			sanitized: &fleet.Software{
 				Name:    "Citrix Workspace 2309",
 				Version: "2309.1.104",
+			},
+		},
+		{
+			// Regression for #46811: a Citrix-published "Citrix Workspace" program
+			// whose name carries no YYMM suffix must still be version-normalized,
+			// otherwise the raw file version (e.g. 25.7.1.6) leaks into the CPE.
+			name: "Citrix Workspace bare name on Windows (#46811)",
+			s: &fleet.Software{
+				Name:    "Citrix Workspace",
+				Version: "25.7.1.6",
+				Source:  "programs",
+				Vendor:  "Citrix Systems, Inc.",
+			},
+			sanitized: &fleet.Software{
+				Name:    "Citrix Workspace",
+				Version: "2507.1.6",
+				Source:  "programs",
+				Vendor:  "Citrix Systems, Inc.",
+			},
+		},
+		{
+			// Sibling components from the same install ("(DV)", "(SSON)", "(USB)",
+			// "Inside") also lack the YYMM suffix and must be normalized.
+			name: "Citrix Workspace component on Windows (#46811)",
+			s: &fleet.Software{
+				Name:    "Citrix Workspace(DV)",
+				Version: "26.3.0.171",
+				Source:  "programs",
+				Vendor:  "Citrix Systems, Inc.",
+			},
+			sanitized: &fleet.Software{
+				Name:    "Citrix Workspace(DV)",
+				Version: "2603.0.171",
+				Source:  "programs",
+				Vendor:  "Citrix Systems, Inc.",
 			},
 		},
 		{
@@ -2142,10 +2942,241 @@ func TestMutateSoftware(t *testing.T) {
 				Source:  "programs",
 			},
 		},
+		{
+			name: "MacVim with known Vim version (9.0.1897 -> 178)",
+			s: &fleet.Software{
+				Name:             "MacVim",
+				Version:          "9.0.1897",
+				Source:           "apps",
+				BundleIdentifier: "org.vim.MacVim",
+			},
+			sanitized: &fleet.Software{
+				Name:             "MacVim",
+				Version:          "178",
+				Source:           "apps",
+				BundleIdentifier: "org.vim.MacVim",
+			},
+		},
+		{
+			name: "MacVim with known Vim version (9.1.0 -> 179)",
+			s: &fleet.Software{
+				Name:             "MacVim",
+				Version:          "9.1.0",
+				Source:           "apps",
+				BundleIdentifier: "org.vim.MacVim",
+			},
+			sanitized: &fleet.Software{
+				Name:             "MacVim",
+				Version:          "179",
+				Source:           "apps",
+				BundleIdentifier: "org.vim.MacVim",
+			},
+		},
+		{
+			name: "MacVim with prerelease Vim version (9.1.1577 -> 181.2)",
+			s: &fleet.Software{
+				Name:             "MacVim",
+				Version:          "9.1.1577",
+				Source:           "apps",
+				BundleIdentifier: "org.vim.MacVim",
+			},
+			sanitized: &fleet.Software{
+				Name:             "MacVim",
+				Version:          "181.2",
+				Source:           "apps",
+				BundleIdentifier: "org.vim.MacVim",
+			},
+		},
+		{
+			name: "MacVim with unknown Vim version (leaves as-is)",
+			s: &fleet.Software{
+				Name:             "MacVim",
+				Version:          "9.2.9999",
+				Source:           "apps",
+				BundleIdentifier: "org.vim.MacVim",
+			},
+			sanitized: &fleet.Software{
+				Name:             "MacVim",
+				Version:          "9.2.9999",
+				Source:           "apps",
+				BundleIdentifier: "org.vim.MacVim",
+			},
+		},
+		{
+			name: "MacVim from wrong source (not transformed)",
+			s: &fleet.Software{
+				Name:    "MacVim",
+				Version: "9.0.1897",
+				Source:  "programs",
+			},
+			sanitized: &fleet.Software{
+				Name:    "MacVim",
+				Version: "9.0.1897",
+				Source:  "programs",
+			},
+		},
+		{
+			name: "Homebrew imp (Integrative Modeling Platform)",
+			s: &fleet.Software{
+				Name:    "imp",
+				Version: "2.23.0_13",
+				Source:  "homebrew_packages",
+			},
+			sanitized: &fleet.Software{
+				Name:    "integrative-modeling-platform",
+				Version: "2.23.0_13",
+				Source:  "homebrew_packages",
+			},
+		},
+		{
+			name: "imp from non-Homebrew source (should not be renamed)",
+			s: &fleet.Software{
+				Name:    "imp",
+				Version: "5.0.22",
+				Source:  "programs",
+			},
+			sanitized: &fleet.Software{
+				Name:    "imp",
+				Version: "5.0.22",
+				Source:  "programs",
+			},
+		},
+		{
+			name: "Homebrew imp with different version",
+			s: &fleet.Software{
+				Name:    "imp",
+				Version: "2.20.0",
+				Source:  "homebrew_packages",
+			},
+			sanitized: &fleet.Software{
+				Name:    "integrative-modeling-platform",
+				Version: "2.20.0",
+				Source:  "homebrew_packages",
+			},
+		},
+		{
+			name: "ninxsoft Mist (macOS installer download tool)",
+			s: &fleet.Software{
+				Name:             "Mist",
+				Version:          "0.30",
+				Source:           "apps",
+				BundleIdentifier: "com.ninxsoft.mist",
+			},
+			sanitized: &fleet.Software{
+				Name:             "ninxsoft-mist",
+				Version:          "0.30",
+				Source:           "apps",
+				BundleIdentifier: "com.ninxsoft.mist",
+			},
+		},
+		{
+			name: "7-Zip on Windows with four-part MSI version",
+			s: &fleet.Software{
+				Name:    "7-Zip 24.09 (x64)",
+				Version: "24.09.00.0",
+				Source:  "programs",
+			},
+			sanitized: &fleet.Software{
+				Name:    "7-Zip 24.09 (x64)",
+				Version: "24.09",
+				Source:  "programs",
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.NotPanics(t, func() { mutateSoftware(tc.s, log.NewNopLogger()) })
+			require.NotPanics(t, func() { mutateSoftware(t.Context(), tc.s, slog.New(slog.DiscardHandler)) })
 			require.Equal(t, tc.sanitized, tc.s)
+		})
+	}
+}
+
+func TestCitrixWorkspaceLTSR(t *testing.T) {
+	item := &IndexedCPEItem{
+		Product: "workspace",
+		Vendor:  "citrix",
+	}
+
+	for _, tc := range []struct {
+		name     string
+		software fleet.Software
+		wantCPE  string
+	}{
+		{
+			name: "Citrix Workspace 2203 LTSR on Windows",
+			software: fleet.Software{
+				Name:    "Citrix Workspace 2203",
+				Version: "22.3.1.41",
+				Source:  "programs",
+				Vendor:  "Citrix Systems, Inc.",
+			},
+			wantCPE: "cpe:2.3:a:citrix:workspace:2203.1.41:*:*:*:ltsr:windows:*:*",
+		},
+		{
+			// #41790: cumulative updates (e.g. CU4 = 22.3.4000.4080) must be LTSR too.
+			name: "Citrix Workspace 2203 LTSR CU4 on Windows (#41790)",
+			software: fleet.Software{
+				Name:    "Citrix Workspace 2203",
+				Version: "22.3.4000.4080",
+				Source:  "programs",
+				Vendor:  "Citrix Systems, Inc.",
+			},
+			wantCPE: "cpe:2.3:a:citrix:workspace:2203.4000.4080:*:*:*:ltsr:windows:*:*",
+		},
+		{
+			name: "Citrix Workspace 2402 LTSR on Windows",
+			software: fleet.Software{
+				Name:    "Citrix Workspace 2402",
+				Version: "24.2.0.65",
+				Source:  "programs",
+				Vendor:  "Citrix Systems, Inc.",
+			},
+			wantCPE: "cpe:2.3:a:citrix:workspace:2402.0.65:*:*:*:ltsr:windows:*:*",
+		},
+		{
+			name: "Citrix Workspace non-LTSR on Windows",
+			software: fleet.Software{
+				Name:    "Citrix Workspace 2309",
+				Version: "23.9.1.104",
+				Source:  "programs",
+				Vendor:  "Citrix Systems, Inc.",
+			},
+			wantCPE: "cpe:2.3:a:citrix:workspace:2309.1.104:*:*:*:*:windows:*:*",
+		},
+		{
+			name: "Citrix Workspace LTSR version on Mac (not programs source)",
+			software: fleet.Software{
+				Name:    "Citrix Workspace.app",
+				Version: "24.2.0.65",
+				Source:  "apps",
+				Vendor:  "Citrix Systems, Inc.",
+			},
+			wantCPE: "cpe:2.3:a:citrix:workspace:2402.0.65:*:*:*:*:macos:*:*",
+		},
+		{
+			name: "Citrix Workspace 1912 LTSR on Windows",
+			software: fleet.Software{
+				Name:    "Citrix Workspace 1912",
+				Version: "19.12.0.5",
+				Source:  "programs",
+				Vendor:  "Citrix Systems, Inc.",
+			},
+			wantCPE: "cpe:2.3:a:citrix:workspace:1912.0.5:*:*:*:ltsr:windows:*:*",
+		},
+		{
+			name: "Citrix Workspace 2507.1 LTSR on Windows",
+			software: fleet.Software{
+				Name:    "Citrix Workspace 2507",
+				Version: "25.7.1.50",
+				Source:  "programs",
+				Vendor:  "Citrix Systems, Inc.",
+			},
+			wantCPE: "cpe:2.3:a:citrix:workspace:2507.1.50:*:*:*:ltsr:windows:*:*",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mutateSoftware(t.Context(), &tc.software, slog.New(slog.DiscardHandler))
+			got := item.FmtStr(&tc.software)
+			require.Equal(t, tc.wantCPE, got)
 		})
 	}
 }

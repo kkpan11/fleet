@@ -7,6 +7,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/fleetdm/fleet/v4/server/mdm/android"
 	"github.com/fleetdm/fleet/v4/server/ptr"
 	"github.com/stretchr/testify/require"
 )
@@ -26,6 +27,14 @@ func TestScriptValidate(t *testing.T) {
 			wantErr: nil,
 		},
 		{
+			name: "valid python script",
+			script: Script{
+				Name:           "test.py",
+				ScriptContents: "#!/usr/bin/env python3\nprint('hi')",
+			},
+			wantErr: nil,
+		},
+		{
 			name: "empty name",
 			script: Script{
 				Name:           "",
@@ -34,12 +43,28 @@ func TestScriptValidate(t *testing.T) {
 			wantErr: errors.New("The file name must not be empty."),
 		},
 		{
+			name: "name with a slash",
+			script: Script{
+				Name:           "a/test.sh",
+				ScriptContents: "valid",
+			},
+			wantErr: errors.New(`The file name must not contain "/" or "\".`),
+		},
+		{
+			name: "name with a backslash",
+			script: Script{
+				Name:           `a\test.ps1`,
+				ScriptContents: "valid",
+			},
+			wantErr: errors.New(`The file name must not contain "/" or "\".`),
+		},
+		{
 			name: "invalid extension",
 			script: Script{
 				Name:           "test.txt",
 				ScriptContents: "valid",
 			},
-			wantErr: errors.New("File type not supported. Only .sh and .ps1 file type is allowed."),
+			wantErr: errors.New("File type not supported. Only .sh, .py, and .ps1 file types are allowed."),
 		},
 		{
 			name: "invalid script content",
@@ -49,12 +74,78 @@ func TestScriptValidate(t *testing.T) {
 			},
 			wantErr: errors.New("Script contents must not be empty."),
 		},
+		{
+			name: "ps1 with pwsh shebang",
+			script: Script{
+				Name:           "test.ps1",
+				ScriptContents: "#!/usr/bin/pwsh\nWrite-Host hi",
+			},
+			wantErr: errors.New(`PowerShell scripts must not start with a shebang ("#!").`),
+		},
+		{
+			name: "ps1 with env pwsh shebang",
+			script: Script{
+				Name:           "test.ps1",
+				ScriptContents: "#!/usr/bin/env pwsh\nWrite-Host hi",
+			},
+			wantErr: errors.New(`PowerShell scripts must not start with a shebang ("#!").`),
+		},
+		{
+			name: "ps1 with shell shebang",
+			script: Script{
+				Name:           "test.ps1",
+				ScriptContents: "#!/bin/bash\nWrite-Host hi",
+			},
+			wantErr: errors.New(`PowerShell scripts must not start with a shebang ("#!").`),
+		},
+		{
+			name: "ps1 without shebang",
+			script: Script{
+				Name:           "test.ps1",
+				ScriptContents: "Write-Host hi",
+			},
+			wantErr: nil,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			err := tt.script.ValidateNewScript()
 			require.Equal(t, tt.wantErr, err)
+		})
+	}
+}
+
+func TestValidateScriptPlatform(t *testing.T) {
+	tests := []struct {
+		name       string
+		scriptName string
+		platform   string
+		want       bool
+	}{
+		{"sh on darwin", "run.sh", "darwin", true},
+		{"sh on ubuntu", "run.sh", "ubuntu", true},
+		{"sh on windows", "run.sh", "windows", false},
+		{"upper-case sh on darwin", "RUN.SH", "darwin", true},
+		{"upper-case sh on windows", "RUN.SH", "windows", false},
+		{"py on darwin", "hello.py", "darwin", true},
+		{"py on linux", "hello.py", "linux", true},
+		{"py on windows", "hello.py", "windows", false},
+		{"upper-case py on darwin", "HELLO.PY", "darwin", true},
+		{"upper-case py on linux", "HELLO.PY", "linux", true},
+		{"upper-case py on windows", "HELLO.PY", "windows", false},
+		{"mixed-case py on darwin", "Hello.Py", "darwin", true},
+		{"ps1 on windows", "win.ps1", "windows", true},
+		{"ps1 on darwin", "win.ps1", "darwin", false},
+		{"upper-case ps1 on windows", "WIN.PS1", "windows", true},
+		{"upper-case ps1 on darwin", "WIN.PS1", "darwin", false},
+		{"unknown ext on darwin", "run.txt", "darwin", false},
+		{"no ext on windows", "run", "windows", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, ValidateScriptPlatform(tt.scriptName, tt.platform))
 		})
 	}
 }
@@ -92,8 +183,23 @@ func TestValidateShebang(t *testing.T) {
 			directExecute: true,
 		},
 		{
+			name:          "python3 env shebang",
+			contents:      "#!/usr/bin/env python3\nprint('hi')",
+			directExecute: true,
+		},
+		{
+			name:          "python3 direct shebang",
+			contents:      "#!/usr/bin/python3\nprint('hi')",
+			directExecute: true,
+		},
+		{
+			name:          "python3 env shebang with args",
+			contents:      "#!/usr/bin/env python3 -u\nprint('hi')",
+			directExecute: true,
+		},
+		{
 			name:          "shebang with unsupported interpreter",
-			contents:      "#!/usr/bin/python\nprint('hi')",
+			contents:      "#!/bin/ksh\necho hi",
 			directExecute: false,
 			err:           ErrUnsupportedInterpreter,
 		},
@@ -176,11 +282,171 @@ func TestValidateHostScriptContents(t *testing.T) {
 			script:  "#!/usr/bin/zsh\necho 'hello'",
 			wantErr: nil,
 		},
+		{
+			name:    "valid python script",
+			script:  "#!/usr/bin/env python3\nprint('hello')",
+			wantErr: nil,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			err := ValidateHostScriptContents(tt.script, !tt.isUnsaved)
+			require.Equal(t, tt.wantErr, err)
+		})
+	}
+}
+
+func TestValidateSoftwareInstallerScript(t *testing.T) {
+	tests := []struct {
+		name     string
+		script   string
+		platform string
+		wantErr  error
+	}{
+		{
+			name:     "empty script is valid (darwin)",
+			script:   "",
+			platform: "darwin",
+			wantErr:  nil,
+		},
+		{
+			name:     "empty script is valid (windows)",
+			script:   "",
+			platform: "windows",
+			wantErr:  nil,
+		},
+		{
+			name:     "empty script is valid (linux)",
+			script:   "",
+			platform: "linux",
+			wantErr:  nil,
+		},
+		{
+			name:     "valid shell script with bash shebang on darwin",
+			script:   "#!/bin/bash\necho hello",
+			platform: "darwin",
+			wantErr:  nil,
+		},
+		{
+			name:     "valid shell script with sh shebang on darwin",
+			script:   "#!/bin/sh\necho hello",
+			platform: "darwin",
+			wantErr:  nil,
+		},
+		{
+			name:     "valid shell script with zsh shebang on darwin",
+			script:   "#!/bin/zsh\necho hello",
+			platform: "darwin",
+			wantErr:  nil,
+		},
+		{
+			name:     "valid shell script with no shebang on darwin",
+			script:   "echo hello",
+			platform: "darwin",
+			wantErr:  nil,
+		},
+		{
+			name:     "valid shell script with bash shebang on linux",
+			script:   "#!/bin/bash\necho hello",
+			platform: "linux",
+			wantErr:  nil,
+		},
+		{
+			name:     "valid shell script with no shebang on linux",
+			script:   "echo hello",
+			platform: "linux",
+			wantErr:  nil,
+		},
+		{
+			name:     "unsupported interpreter on darwin",
+			script:   "#!/usr/bin/perl\nprint 'hello'",
+			platform: "darwin",
+			wantErr:  ErrUnsupportedShellInterpreter,
+		},
+		{
+			name:     "unsupported interpreter on linux",
+			script:   "#!/usr/bin/perl\nprint 'hello'",
+			platform: "linux",
+			wantErr:  ErrUnsupportedShellInterpreter,
+		},
+		{
+			name:     "unsupported interpreter on windows is OK (shebang not checked)",
+			script:   "#!/usr/bin/perl\nprint 'hello'",
+			platform: "windows",
+			wantErr:  nil,
+		},
+		{
+			name:     "valid powershell content on windows",
+			script:   "Write-Host 'hello'",
+			platform: "windows",
+			wantErr:  nil,
+		},
+		{
+			name:     "too large by byte count (darwin)",
+			script:   strings.Repeat("a", utf8.UTFMax*SavedScriptMaxRuneLen+1),
+			platform: "darwin",
+			wantErr:  errors.New(RunScriptSavedMaxLenErrMsg),
+		},
+		{
+			name:     "too large by rune count (darwin)",
+			script:   strings.Repeat("🙂", SavedScriptMaxRuneLen+1),
+			platform: "darwin",
+			wantErr:  errors.New(RunScriptSavedMaxLenErrMsg),
+		},
+		{
+			name:     "too large by byte count (windows)",
+			script:   strings.Repeat("a", utf8.UTFMax*SavedScriptMaxRuneLen+1),
+			platform: "windows",
+			wantErr:  errors.New(RunScriptSavedMaxLenErrMsg),
+		},
+		{
+			name:     "too large by byte count (linux)",
+			script:   strings.Repeat("a", utf8.UTFMax*SavedScriptMaxRuneLen+1),
+			platform: "linux",
+			wantErr:  errors.New(RunScriptSavedMaxLenErrMsg),
+		},
+		{
+			name:     "invalid utf8 encoding (darwin)",
+			script:   string([]byte{0xff, 0xfe, 0xfd}),
+			platform: "darwin",
+			wantErr:  errors.New("Wrong data format. Only plain text allowed."),
+		},
+		{
+			name:     "invalid utf8 encoding (windows)",
+			script:   string([]byte{0xff, 0xfe, 0xfd}),
+			platform: "windows",
+			wantErr:  errors.New("Wrong data format. Only plain text allowed."),
+		},
+		{
+			name:     "invalid utf8 encoding (linux)",
+			script:   string([]byte{0xff, 0xfe, 0xfd}),
+			platform: "linux",
+			wantErr:  errors.New("Wrong data format. Only plain text allowed."),
+		},
+		{
+			name:     "at exactly the size limit is valid",
+			script:   strings.Repeat("a", SavedScriptMaxRuneLen),
+			platform: "darwin",
+			wantErr:  nil,
+		},
+		{
+			name:     "python shebang is rejected on darwin (software installer scripts are shell only)",
+			script:   "#!/usr/bin/env python3\nprint('hello')",
+			platform: "darwin",
+			wantErr:  ErrUnsupportedShellInterpreter,
+		},
+		{
+			name:     "python shebang is rejected on linux (software installer scripts are shell only)",
+			script:   "#!/usr/bin/env python3\nprint('hello')",
+			platform: "linux",
+			wantErr:  ErrUnsupportedShellInterpreter,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateSoftwareInstallerScript(tt.script, tt.platform)
 			require.Equal(t, tt.wantErr, err)
 		})
 	}
@@ -285,4 +551,75 @@ func TestUserMessage(t *testing.T) {
 	hsr.ExitCode = ptr.Int64(-2)
 	m = hsr.UserMessage(false, ptr.Int(0))
 	require.Equal(t, RunScriptDisabledErrMsg, m)
+}
+
+func TestHostLockWipeStatusAndroidUnlockPIN(t *testing.T) {
+	ackedAt := time.Date(2026, 11, 11, 10, 30, 0, 0, time.UTC)
+	resetPassword := &MDMCommand{RequestType: string(android.MDMAndroidCommandTypeResetPassword)}
+	acked := &MDMCommandResult{Status: string(android.MDMAndroidCommandStatusAcknowledged), UpdatedAt: ackedAt}
+
+	cases := []struct {
+		name   string
+		status HostLockWipeStatus
+		want   bool
+	}{
+		{
+			name:   "acknowledged lock with a PIN",
+			status: HostLockWipeStatus{HostFleetPlatform: "android", UnlockPIN: "135792", LockMDMCommand: resetPassword, LockMDMCommandResult: acked},
+			want:   true,
+		},
+		{
+			name:   "pending lock",
+			status: HostLockWipeStatus{HostFleetPlatform: "android", UnlockPIN: "135792", LockMDMCommand: resetPassword},
+		},
+		{
+			name: "failed lock",
+			status: HostLockWipeStatus{
+				HostFleetPlatform: "android", UnlockPIN: "135792", LockMDMCommand: resetPassword,
+				LockMDMCommandResult: &MDMCommandResult{Status: string(android.MDMAndroidCommandStatusError), UpdatedAt: ackedAt},
+			},
+		},
+		{
+			name: "lock from before Fleet 5",
+			status: HostLockWipeStatus{
+				HostFleetPlatform: "android", LockMDMCommand: &MDMCommand{RequestType: string(android.MDMAndroidCommandTypeLock)},
+				LockMDMCommandResult: acked,
+			},
+		},
+		{
+			name:   "no PIN",
+			status: HostLockWipeStatus{HostFleetPlatform: "android", LockMDMCommand: resetPassword, LockMDMCommandResult: acked},
+		},
+		{
+			name:   "never locked",
+			status: HostLockWipeStatus{HostFleetPlatform: "android"},
+		},
+		{
+			name: "wiped after the lock",
+			status: HostLockWipeStatus{
+				HostFleetPlatform: "android", UnlockPIN: "135792", LockMDMCommand: resetPassword, LockMDMCommandResult: acked,
+				WipeMDMCommand:       &MDMCommand{RequestType: "WIPE"},
+				WipeMDMCommandResult: &MDMCommandResult{Status: string(android.MDMAndroidCommandStatusAcknowledged), UpdatedAt: ackedAt.Add(time.Minute)},
+			},
+		},
+		{
+			name:   "macOS lock with a PIN",
+			status: HostLockWipeStatus{HostFleetPlatform: "darwin", UnlockPIN: "135792", LockMDMCommand: resetPassword, LockMDMCommandResult: acked},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, tc.status.IsAndroidUnlockPINAvailable())
+			if tc.want {
+				require.Equal(t, ackedAt, tc.status.AndroidLockedAt())
+			} else {
+				require.True(t, tc.status.AndroidLockedAt().IsZero())
+			}
+			// Android is never reported as locked, so Lock and Wipe stay available.
+			if tc.status.HostFleetPlatform == "android" && !tc.status.IsWiped() {
+				require.False(t, tc.status.IsLocked())
+				require.Equal(t, DeviceStatusUnlocked, tc.status.DeviceStatus())
+			}
+		})
+	}
 }

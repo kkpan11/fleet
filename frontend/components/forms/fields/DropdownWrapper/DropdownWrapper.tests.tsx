@@ -1,7 +1,14 @@
-import React from "react";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import DropdownWrapper, { CustomOptionType } from "./DropdownWrapper";
+import React from "react";
+
+import { COLORS } from "styles/var/colors";
+
+import DropdownWrapper, {
+  CustomOptionType,
+  generateCustomDropdownStyles,
+  getOptionBackgroundColor,
+} from "./DropdownWrapper";
 
 const sampleOptions: CustomOptionType[] = [
   {
@@ -100,31 +107,94 @@ describe("DropdownWrapper Component", () => {
     expect(screen.getByText(/no results found/i)).toBeInTheDocument();
   });
 
-  test("doesn't render selected value when variant is button", async () => {
-    const buttonText = "Click me";
-    render(
+  test("shows the disabled tooltip on hover when disabled with content provided", async () => {
+    const { container } = render(
       <DropdownWrapper
         options={sampleOptions}
         value="option1"
         onChange={mockOnChange}
         name="test-dropdown"
         label="Test Dropdown"
-        placeholder={buttonText}
-        variant="button"
+        isDisabled
+        disabledTooltipContent="Reason it is disabled"
       />
     );
 
-    // Check if the button text is rendered
-    expect(screen.getByText(buttonText)).toBeInTheDocument();
+    const tooltipAnchor = container.querySelector(
+      ".dropdown-wrapper__disabled-tooltip .component__tooltip-wrapper__element"
+    );
+    expect(tooltipAnchor).toBeInTheDocument();
 
-    // Open the dropdown
-    await userEvent.click(screen.getByText(buttonText));
+    // react-tooltip only mounts the tip content once the anchor is hovered
+    await userEvent.hover(tooltipAnchor as Element);
+    expect(
+      await screen.findByText(/reason it is disabled/i)
+    ).toBeInTheDocument();
+  });
 
-    // Select Option 2
-    await userEvent.click(screen.getByText(/option 2/i));
+  // The tooltip wraps the control only when isDisabled and disabledTooltipContent are both set.
+  // Each case below drops one of those two operands, so neither can be removed from the condition.
+  test.each([
+    {
+      caseName: "enabled",
+      props: { disabledTooltipContent: "Reason it is disabled" },
+    },
+    { caseName: "disabled without content", props: { isDisabled: true } },
+  ])("does not render the disabled tooltip when $caseName", ({ props }) => {
+    const { container } = render(
+      <DropdownWrapper
+        options={sampleOptions}
+        value="option1"
+        onChange={mockOnChange}
+        name="test-dropdown"
+        label="Test Dropdown"
+        {...props}
+      />
+    );
 
-    // Check if the button text is still rendered and not replaced by the selected option
-    expect(screen.getByText(buttonText)).toBeInTheDocument();
-    expect(screen.queryByText(/option 2/i)).not.toBeInTheDocument();
+    expect(
+      container.querySelector(".dropdown-wrapper__disabled-tooltip")
+    ).not.toBeInTheDocument();
+  });
+
+  describe("option states", () => {
+    const optionState = (state: { isFocused: boolean; isSelected: boolean }) =>
+      state as Parameters<typeof getOptionBackgroundColor>[0];
+
+    test("hovered and selected options share the design system shade", () => {
+      [
+        { isFocused: true, isSelected: false },
+        { isFocused: false, isSelected: true },
+        { isFocused: true, isSelected: true },
+      ].forEach((state) =>
+        expect(getOptionBackgroundColor(optionState(state))).toBe(
+          COLORS["ui-fleet-black-5"]
+        )
+      );
+    });
+
+    test("leaves other options transparent", () => {
+      expect(
+        getOptionBackgroundColor(
+          optionState({ isFocused: false, isSelected: false })
+        )
+      ).toBe("transparent");
+    });
+
+    test("marks only the selected option in bold", () => {
+      const optionStyles = generateCustomDropdownStyles().option;
+      const fontWeight = (state: { isFocused: boolean; isSelected: boolean }) =>
+        optionStyles?.({}, optionState(state))?.fontWeight;
+
+      expect(fontWeight({ isFocused: false, isSelected: true })).toBe("600");
+      expect(fontWeight({ isFocused: true, isSelected: false })).toBe("normal");
+    });
+
+    test("separates neighboring options with a 2px gap", () => {
+      const optionStyles = generateCustomDropdownStyles().option;
+      expect(
+        optionStyles?.({}, optionState({ isFocused: false, isSelected: true }))
+      ).toMatchObject({ "&:not(:last-child)": { marginBottom: "2px" } });
+    });
   });
 });

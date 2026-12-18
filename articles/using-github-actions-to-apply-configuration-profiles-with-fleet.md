@@ -1,6 +1,8 @@
 # Using GitHub Actions to apply configuration profiles with Fleet
 
-![Using GitHub Actions to apply configuration profiles with Fleet](../website/assets/images/articles/using-github-actions-to-apply-configuration-profiles-with-fleet@2x.jpg)
+> **Archived.** The GitHub Action this guide uses is no longer maintained, and these steps may not work with current versions of Fleet. To manage configuration profiles from a GitHub repository, use [GitOps](https://fleetdm.com/docs/configuration/yaml-files) instead.
+
+![Using GitHub Actions to apply configuration profiles with Fleet](../website/assets/images/articles/using-github-actions-to-apply-configuration-profiles-with-fleet-1600x900@2x.jpg)
 
 In the ever-evolving realm of software management, automated workflows are an essential tool in maintaining system efficiency and security. At the heart of this drive towards automation is GitHub Actions, a powerful platform that enables developers to automate, customize, and execute software development workflows directly in their repositories. In this blog post, we focus on utilizing GitHub Actions with Fleet to apply the latest configuration profiles from your repository.
 
@@ -19,54 +21,54 @@ Fleet maintains a GitHub Action for applying the latest configuration profiles i
 
 1. Overview:
     1. Create a `.github/workflows` directory in your repo if it does not already exist.
-    2. Inside the `.github/workflows` directory, create a new file named `fleetctl-team.yml`
-    3. In the `fleetctl-team.yml`, add the [minimum recommended workflow](https://github.com/fleetdm/fleet/blob/main/.github/workflows/example-workflow.yaml): 
+    2. Inside the `.github/workflows` directory, create a new file named `fleetctl-fleet.yml`
+    3. In the `fleetctl-fleet.yml`, add the workflow below. For new setups, use the [workflow that `fleetctl new` creates](https://github.com/fleetdm/fleet/blob/main/cmd/fleetctl/fleetctl/templates/new/.github/workflows/workflow.template.yml) instead. It runs `fleetctl gitops` and works with the GitOps repository that `fleetctl new` generates.
 
 
-``` 
+```yaml
 name: Apply latest configuration profiles (example)
-    on:
-      push:
-        branches:
-          - main
-        paths:
-          - "path/to/**.mobileconfig"
-      workflow_dispatch: # Manual
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "path/to/**.mobileconfig"
+  workflow_dispatch: # Manual
 
-    # This allows a subsequently queued workflow run to interrupt previous runs
-    concurrency:
-      group: ${ github.workflow }-${ github.head_ref || github.run_id}
-      cancel-in-progress: true
+# This allows a subsequently queued workflow run to interrupt previous runs
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
 
-    defaults:
-      run:
-        # fail-fast using bash -eo pipefail. See https://docs.github.com/en/actions/using-workflows/workflow-syntax-for-github-actions#exit-codes-and-error-action-preference
-        shell: bash
+defaults:
+  run:
+    # fail-fast using bash -eo pipefail. See https://docs.github.com/en/actions/using-workflows/workflow-syntax-for-github-actions#exit-codes-and-error-action-preference
+    shell: bash
 
-    permissions:
-      contents: read
+permissions:
+  contents: read
 
-    env:
-      FLEET_API_TOKEN: ${ secrets.FLEET_API_TOKEN }
-      FLEET_URL: ${ secrets.FLEET_URL }
-      TOKEN_USED_BY_PROFILE: ${ secrets.TOKEN_USED_BY_PROFILE }
+env:
+  FLEET_API_TOKEN: ${{ secrets.FLEET_API_TOKEN }}
+  FLEET_URL: ${{ secrets.FLEET_URL }}
+  TOKEN_USED_BY_PROFILE: ${{ secrets.TOKEN_USED_BY_PROFILE }}
 
-    jobs:
-      apply-profiles:
-        timeout-minutes: 5
-        runs-on: ubuntu-latest
-        steps:
-          - name: Apply configuration profiles and updates
-            uses: fleetdm/fleet-mdm-gitops@026ee84a69cb89c869fedbe27c969bf89def418b
-            with:
-              FLEET_API_TOKEN: $FLEET_API_TOKEN
-              FLEET_URL: $FLEET_URL
-              FLEET_TEAM_NAME: Workstations
-              MDM_CONFIG_REPO: fleetdm/fleet
-              MDM_CONFIG_DIRECTORY: mdm_profiles
-              MAC_OS_MIN_VERSION: 13.3.2
-              MAC_OS_VERSION_DEADLINE: 2023-06-15
-              MAC_OS_ENABLE_DISK_ENCRYPTION: true
+jobs:
+  apply-profiles:
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    steps:
+      - name: Apply configuration profiles and updates
+        uses: fleetdm/fleet-mdm-gitops@026ee84a69cb89c869fedbe27c969bf89def418b
+        with:
+          FLEET_API_TOKEN: ${{ secrets.FLEET_API_TOKEN }}
+          FLEET_URL: ${{ secrets.FLEET_URL }}
+          FLEET_TEAM_NAME: Workstations
+          MDM_CONFIG_REPO: your-org/your-repo
+          MDM_CONFIG_DIRECTORY: mdm_profiles
+          MAC_OS_MIN_VERSION: 13.3.2
+          MAC_OS_VERSION_DEADLINE: 2023-06-15
+          MAC_OS_ENABLE_DISK_ENCRYPTION: true
 ```
 
 > The example configuration profile action takes advantage of variables on workflow run. Learn more about [Variables in GitHubActions](https://docs.github.com/en/actions/learn-github-actions/variables).
@@ -87,7 +89,7 @@ name: Apply latest configuration profiles (example)
 
         2. Clicking the add new button.
 
-    7. Name your yaml file `fleetctl-team.yml`
+    7. Name your yaml file `fleetctl-fleet.yml`
     ![Name your yaml file.](../website/assets/images/articles/using-github-actions-to-apply-configuration-profiles-with-fleet10-604x225@2x.png "Name your yaml file.")
 
     8. Under _Marketplace_ in the right column, search for “Fleet.”  
@@ -113,11 +115,11 @@ name: Apply latest configuration profiles (example)
 
   `FLEET_URL:` This is the URL of your Fleet instance.
 
-  `FLEET_TEAM_NAME:` Fleet team name to apply MDM configuration profiles to. The default is _Workstations_.
+  `FLEET_TEAM_NAME:` Name of the fleet to apply MDM configuration profiles to. The default is _Workstations_.
 
-  `MDM_CONFIG_REPO:` Repository containing MDM configuration profiles. The default is _fleetdm/fleet_.
+  `MDM_CONFIG_REPO:` Your repository containing MDM configuration profiles, for example _your-org/your-repo_.
 
-  `MDM_CONFIG_DIRECTORY:` Directory in the repo where MDM configuration files are stored. The default is _mdm_profiles_.
+  `MDM_CONFIG_DIRECTORY:` Directory in your repository where MDM configuration files are stored, for example _mdm_profiles_.
 
   `MAC_OS_MIN_VERSION:` Minimum macOS version of hosts. The default is _13.3.1_.
 
@@ -167,5 +169,5 @@ With this in place, you need to trigger your GitHub action by adding configurati
 <meta name="authorGitHubUsername" value="spokanemac">
 <meta name="category" value="guides">
 <meta name="publishedOn" value="2023-05-31">
-<meta name="articleImageUrl" value="../website/assets/images/articles/using-github-actions-to-apply-configuration-profiles-with-fleet@2x.jpg">
+<meta name="articleImageUrl" value="../website/assets/images/articles/using-github-actions-to-apply-configuration-profiles-with-fleet-1600x900@2x.jpg">
 <meta name="description" value="A guide on using GitHub Actions with Fleet for efficient and automated application of the latest configuration profiles for a GitOps workflow.">

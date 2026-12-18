@@ -4,20 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/pprof"
+	"time"
 
+	"github.com/fleetdm/fleet/v4/server/agentws"
 	"github.com/fleetdm/fleet/v4/server/config"
 	"github.com/fleetdm/fleet/v4/server/contexts/logging"
 	"github.com/fleetdm/fleet/v4/server/contexts/token"
+	"github.com/fleetdm/fleet/v4/server/contexts/viewer"
 	"github.com/fleetdm/fleet/v4/server/errorstore"
 	"github.com/fleetdm/fleet/v4/server/fleet"
 	"github.com/fleetdm/fleet/v4/server/service/middleware/auth"
 
 	kithttp "github.com/go-kit/kit/transport/http"
-	kitlog "github.com/go-kit/log"
-	"github.com/go-kit/log/level"
-	"github.com/gorilla/mux"
 )
 
 type debugAuthenticationMiddleware struct {
@@ -39,18 +40,29 @@ func (m *debugAuthenticationMiddleware) Middleware(next http.Handler) http.Handl
 			return
 		}
 
-		if !v.CanPerformActions() {
-			http.Error(w, "Unauthorized", http.StatusForbidden)
+		if !v.CanPerformActions() || v.User.GlobalRole == nil || *v.User.GlobalRole != fleet.RoleAdmin {
+			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
 		}
 
-		next.ServeHTTP(w, r)
+		// Debug routes are not part of the public API catalog, so they can never appear in an
+		// API-only user's endpoint allowlist. A restricted API-only token (api_only with a
+		// non-empty api_endpoints list) must therefore be denied here, matching the least-privilege
+		// scoping that APIOnlyEndpointCheck enforces on the main API path.
+		if v.User.APIOnly && len(v.User.APIEndpoints) > 0 {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+
+		// Attach the authenticated viewer to the request context so downstream debug handlers can record who triggered an
+		// action (e.g. updating trace sampler settings).
+		next.ServeHTTP(w, r.WithContext(viewer.NewContext(r.Context(), *v)))
 	})
 }
 
 func jsonHandler(
-	logger kitlog.Logger,
-	jsonGenerator func(ctx context.Context) (interface{}, error),
+	logger *slog.Logger,
+	jsonGenerator func(ctx context.Context) (any, error),
 ) func(rw http.ResponseWriter, r *http.Request) {
 	return func(rw http.ResponseWriter, r *http.Request) {
 		lc := &logging.LoggingContext{SkipUser: true} // The debug handler does not save the logged-in user.
@@ -71,7 +83,8 @@ func jsonHandler(
 		}
 		b, err := json.MarshalIndent(jsonData, "", "  ")
 		if err != nil {
-			level.Error(logger).Log("err", err)
+			lc.SetErrs(err)
+			lc.Log(ctx, logger)
 			rw.WriteHeader(http.StatusInternalServerError)
 			return
 		}
@@ -80,23 +93,54 @@ func jsonHandler(
 }
 
 // MakeDebugHandler creates an HTTP handler for the Fleet debug endpoints.
-func MakeDebugHandler(svc fleet.Service, config config.FleetConfig, logger kitlog.Logger, eh *errorstore.Handler, ds fleet.Datastore) http.Handler {
-	r := mux.NewRouter()
+func MakeDebugHandler(svc fleet.Service, config config.FleetConfig, logger *slog.Logger, eh *errorstore.Handler, ds fleet.Datastore, agentWSHub *agentws.Hub) http.Handler {
+	r := http.NewServeMux()
 	r.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
 	r.HandleFunc("/debug/pprof/profile", pprof.Profile)
 	r.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 	r.HandleFunc("/debug/pprof/trace", pprof.Trace)
 	r.Handle("/debug/errors", eh)
-	r.PathPrefix("/debug/pprof/").HandlerFunc(func(rw http.ResponseWriter, req *http.Request) { pprof.Index(rw, req) })
+	r.HandleFunc("/debug/pprof/", pprof.Index)
 	r.HandleFunc("/debug/migrations", jsonHandler(logger, func(ctx context.Context) (interface{}, error) { return ds.MigrationStatus(ctx) }))
 	r.HandleFunc("/debug/db/locks", jsonHandler(logger, func(ctx context.Context) (interface{}, error) { return ds.DBLocks(ctx) }))
 	r.HandleFunc("/debug/db/innodb-status", jsonHandler(logger, func(ctx context.Context) (interface{}, error) { return ds.InnoDBStatus(ctx) }))
 	r.HandleFunc("/debug/db/process-list", jsonHandler(logger, func(ctx context.Context) (interface{}, error) { return ds.ProcessList(ctx) }))
+	r.HandleFunc("GET /debug/trace_sampler", jsonHandler(logger, func(ctx context.Context) (any, error) {
+		return ds.GetTraceSamplerSettings(ctx)
+	}))
+	r.HandleFunc("PATCH /debug/trace_sampler", patchTraceSamplerHandler(logger, ds))
+	// Agent WebSocket transport observability: a point-in-time view of the
+	// connections held by THIS server instance; instance_id lets consumers
+	// behind a load balancer tell instances apart. Read-path counters are
+	// collected only with debug logging enabled (see metrics_enabled).
+	r.HandleFunc("GET /debug/agentws", jsonHandler(logger, func(ctx context.Context) (any, error) {
+		if agentWSHub == nil {
+			return map[string]any{"enabled": false}, nil
+		}
+		connections := agentWSHub.Snapshot()
+		readStats := agentWSHub.ReadStats()
+		payload := map[string]any{
+			"enabled":         true,
+			"instance_id":     agentWSHub.InstanceID,
+			"metrics_enabled": config.Logging.Debug,
+			"connections":     connections,
+			"read_stats":      readStats,
+			"notify_counts":   agentWSHub.NotifyCounts(),
+			"pacer_queue_len": agentWSHub.PacerQueueLen(),
+		}
+		// Interval check job timing, for the dashboard's "next sync" countdown.
+		// Remaining time is computed server-side so client clock skew doesn't
+		// matter; zero until the job records its first tick.
+		if next := agentWSHub.NextCheck(); !next.IsZero() {
+			payload["check_interval_seconds"] = config.WebSocket.CheckInterval.Seconds()
+			payload["next_check_in_ms"] = max(0, time.Until(next).Milliseconds())
+		}
+
+		return payload, nil
+	}))
 
 	mw := &debugAuthenticationMiddleware{
 		service: svc,
 	}
-	r.Use(mw.Middleware)
-
-	return r
+	return mw.Middleware(r)
 }

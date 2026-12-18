@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 
 	"github.com/fleetdm/fleet/v4/server/authz"
 	"github.com/fleetdm/fleet/v4/server/contexts/ctxerr"
+	"github.com/fleetdm/fleet/v4/server/contexts/license"
 	"github.com/fleetdm/fleet/v4/server/contexts/logging"
 	"github.com/fleetdm/fleet/v4/server/contexts/viewer"
 	"github.com/fleetdm/fleet/v4/server/fleet"
@@ -18,51 +22,6 @@ import (
 /////////////////////////////////////////////////////////////////////////////////
 // Add
 /////////////////////////////////////////////////////////////////////////////////
-
-type teamPolicyRequest struct {
-	TeamID                uint     `url:"team_id"`
-	QueryID               *uint    `json:"query_id"`
-	Query                 string   `json:"query"`
-	Name                  string   `json:"name"`
-	Description           string   `json:"description"`
-	Resolution            string   `json:"resolution"`
-	Platform              string   `json:"platform"`
-	Critical              bool     `json:"critical" premium:"true"`
-	CalendarEventsEnabled bool     `json:"calendar_events_enabled"`
-	SoftwareTitleID       *uint    `json:"software_title_id"`
-	ScriptID              *uint    `json:"script_id"`
-	LabelsIncludeAny      []string `json:"labels_include_any"`
-	LabelsExcludeAny      []string `json:"labels_exclude_any"`
-}
-
-type teamPolicyResponse struct {
-	Policy *fleet.Policy `json:"policy,omitempty"`
-	Err    error         `json:"error,omitempty"`
-}
-
-func (r teamPolicyResponse) Error() error { return r.Err }
-
-func teamPolicyEndpoint(ctx context.Context, request interface{}, svc fleet.Service) (fleet.Errorer, error) {
-	req := request.(*teamPolicyRequest)
-	resp, err := svc.NewTeamPolicy(ctx, req.TeamID, fleet.NewTeamPolicyPayload{
-		QueryID:               req.QueryID,
-		Name:                  req.Name,
-		Query:                 req.Query,
-		Description:           req.Description,
-		Resolution:            req.Resolution,
-		Platform:              req.Platform,
-		Critical:              req.Critical,
-		CalendarEventsEnabled: req.CalendarEventsEnabled,
-		SoftwareTitleID:       req.SoftwareTitleID,
-		ScriptID:              req.ScriptID,
-		LabelsIncludeAny:      req.LabelsIncludeAny,
-		LabelsExcludeAny:      req.LabelsExcludeAny,
-	})
-	if err != nil {
-		return teamPolicyResponse{Err: err}, nil
-	}
-	return teamPolicyResponse{Policy: resp}, nil
-}
 
 func (svc Service) NewTeamPolicy(ctx context.Context, teamID uint, tp fleet.NewTeamPolicyPayload) (*fleet.Policy, error) {
 	if err := svc.authz.Authorize(ctx, &fleet.Policy{
@@ -75,44 +34,150 @@ func (svc Service) NewTeamPolicy(ctx context.Context, teamID uint, tp fleet.NewT
 
 	vc, ok := viewer.FromContext(ctx)
 	if !ok {
-		return nil, errors.New("user must be authenticated to create team policies")
+		return nil, errors.New("user must be authenticated to create fleet policies")
+	}
+
+	if err := checkAutomationTypeLicense(ctx, tp.AutomationType); err != nil {
+		return nil, err
+	}
+	// Check the patch options against each other before the checks for each option.
+	if fleet.PatchOptionsConflict(tp.PatchWhenClosed, tp.NotifyBeforePatching, tp.PatchDeadline, tp.ForcePatch) {
+		return nil, ctxerr.Wrap(ctx, fleet.NewUserMessageError(fleet.ErrPolicyPatchOptionsMutuallyExclusive, http.StatusUnprocessableEntity))
+	}
+	if err := normalizePatchPolicyCreate(&tp); err != nil {
+		return nil, ctxerr.Wrap(ctx, err, "patch policy fields")
+	}
+	if tp.AutomationType != nil {
+		if err := checkAutomationTypeCompanions(tp.AutomationType, policyAutomationCompanions{
+			softwareTitleID: tp.SoftwareTitleID != nil && *tp.SoftwareTitleID != 0,
+			scriptID:        tp.ScriptID != nil && *tp.ScriptID != 0,
+			profileUUID:     tp.ProfileUUID != nil && *tp.ProfileUUID != "",
+		}); err != nil {
+			return nil, ctxerr.Wrap(ctx, err, "check automation type")
+		}
+		switch *tp.AutomationType {
+		case fleet.PolicyAutomationCalendar:
+			tp.CalendarEventsEnabled = true
+		case fleet.PolicyAutomationConditionalAccess:
+			tp.ConditionalAccessEnabled = true
+		}
 	}
 
 	p, err := svc.newTeamPolicyPayloadToPolicyPayload(ctx, teamID, tp)
 	if err != nil {
 		return nil, err
 	}
+	p.WebhooksAndTicketsEnabled = tp.AutomationType != nil && *tp.AutomationType == fleet.PolicyAutomationWebhookOrTicket
 
 	if err := p.Verify(); err != nil {
 		return nil, ctxerr.Wrap(ctx, &fleet.BadRequestError{
 			Message: fmt.Sprintf("policy payload verification: %s", err),
 		})
 	}
+	if err := svc.checkNewPolicyAutomations(ctx, &teamID, p); err != nil {
+		return nil, err
+	}
+
+	if (len(tp.LabelsIncludeAll) > 0 || len(tp.LabelsExcludeAll) > 0 || len(tp.LabelsIncludeAny) > 0 || len(tp.LabelsExcludeAny) > 0) && !license.IsPremium(ctx) {
+		return nil, fleet.ErrMissingLicense
+	}
+
+	if tp.ProfileUUID != nil && !license.IsPremium(ctx) {
+		return nil, fleet.ErrMissingLicense
+	}
+
+	if err := verifyLabelsToAssociate(ctx, svc.ds, &teamID, slices.Concat(tp.LabelsIncludeAny, tp.LabelsIncludeAll, tp.LabelsExcludeAny, tp.LabelsExcludeAll), vc.User); err != nil {
+		return nil, ctxerr.Wrap(ctx, err, "verify labels to associate")
+	}
+
 	policy, err := svc.ds.NewTeamPolicy(ctx, teamID, ptr.Uint(vc.UserID()), p)
 	if err != nil {
 		return nil, ctxerr.Wrap(ctx, err, "creating policy")
 	}
 
-	if err := svc.populatePolicyInstallSoftware(ctx, policy); err != nil {
-		return nil, ctxerr.Wrap(ctx, err, "populate install_software")
+	if err := svc.populateAutomationsForTeamPolicy(ctx, policy); err != nil {
+		return nil, ctxerr.Wrap(ctx, err, "populate automations")
 	}
-	if err := svc.populatePolicyRunScript(ctx, policy); err != nil {
-		return nil, ctxerr.Wrap(ctx, err, "populate run_script")
+
+	//nolint:nilaway // ds.NewTeamPolicy returns an error whenever policy is nil
+	if policy.Type == fleet.PolicyTypePatch && (policy.PatchWhenClosed || policy.NotifyBeforePatching || policy.PatchDeadline) && policy.PatchSoftwareTitleID != nil {
+		if err := svc.ds.ClearPreInstallQueryForTitle(ctx, teamID, *policy.PatchSoftwareTitleID); err != nil {
+			return nil, ctxerr.Wrap(ctx, err, "clear pre-install query for title")
+		}
+	}
+
+	if teamID == 0 {
+		noTeamID := int64(0)
+		if err := svc.NewActivity(
+			ctx,
+			authz.UserFromContext(ctx),
+			fleet.ActivityTypeCreatedPolicy{
+				ID:       policy.ID,
+				Name:     policy.Name,
+				TeamID:   &noTeamID,
+				TeamName: nil,
+			},
+		); err != nil {
+			return nil, ctxerr.Wrap(ctx, err, "create activity for no-team policy creation")
+		}
+		return policy, nil
 	}
 
 	// Note: Issue #4191 proposes that we move to SQL transactions for actions so that we can
 	// rollback an action in the event of an error writing the associated activity
+
+	var teamName *string
+	if teamID != 0 {
+		if svc.EnterpriseOverrides != nil && svc.EnterpriseOverrides.TeamByIDOrName != nil {
+			team, err := svc.EnterpriseOverrides.TeamByIDOrName(ctx, &teamID, nil)
+			if err != nil {
+				return nil, ctxerr.Wrap(ctx, err, "fetching team details")
+			}
+			teamName = &team.Name
+		}
+	}
+
+	teamIDPtr := int64(teamID)
 	if err := svc.NewActivity(
 		ctx,
 		authz.UserFromContext(ctx),
 		fleet.ActivityTypeCreatedPolicy{
-			ID:   policy.ID,
-			Name: policy.Name,
+			ID:       policy.ID,
+			Name:     policy.Name,
+			TeamID:   &teamIDPtr,
+			TeamName: teamName,
 		},
 	); err != nil {
 		return nil, ctxerr.Wrap(ctx, err, "create activity for team policy creation")
 	}
 	return policy, nil
+}
+
+func (svc *Service) populateAutomationsForTeamPolicy(ctx context.Context, policy *fleet.Policy) error {
+	if policy == nil {
+		return nil
+	}
+	if policy.TeamID == nil {
+		return nil
+	}
+	if err := svc.populatePolicyInstallSoftware(ctx, policy); err != nil {
+		return ctxerr.Wrap(ctx, err, "populate install_software")
+	}
+	if err := svc.populatePolicyRunScript(ctx, policy); err != nil {
+		return ctxerr.Wrap(ctx, err, "populate run_script")
+	}
+	if err := svc.populatePolicyResendConfigProfile(ctx, policy); err != nil {
+		return ctxerr.Wrap(ctx, err, "populate resend_config_profile")
+	}
+	if err := svc.populatePolicyPatchSoftware(ctx, policy); err != nil {
+		return ctxerr.Wrap(ctx, err, "populate patch_software")
+	}
+	// Set force_patch for the response from the software automation and the other patch options, since it isn't stored.
+	if policy.Type == fleet.PolicyTypePatch && policy.SoftwareInstallerID != nil &&
+		!policy.PatchWhenClosed && !policy.NotifyBeforePatching && !policy.PatchDeadline {
+		policy.ForcePatch = true
+	}
+	return nil
 }
 
 func (svc *Service) populatePolicyInstallSoftware(ctx context.Context, p *fleet.Policy) error {
@@ -122,8 +187,10 @@ func (svc *Service) populatePolicyInstallSoftware(ctx context.Context, p *fleet.
 			return ctxerr.Wrap(ctx, err, "get software installer metadata by id")
 		}
 		p.InstallSoftware = &fleet.PolicySoftwareTitle{
-			SoftwareTitleID: *installerMetadata.TitleID,
-			Name:            installerMetadata.SoftwareTitle,
+			SoftwareTitleID:     *installerMetadata.TitleID,
+			SoftwareInstallerID: new(installerMetadata.InstallerID),
+			Name:                installerMetadata.SoftwareTitle,
+			DisplayName:         installerMetadata.DisplayName,
 		}
 		return nil
 	} else if p.VPPAppsTeamsID != nil {
@@ -149,25 +216,185 @@ func (svc *Service) populatePolicyRunScript(ctx context.Context, p *fleet.Policy
 	return nil
 }
 
+func (svc *Service) populatePolicyResendConfigProfile(ctx context.Context, p *fleet.Policy) error {
+	if p.ResendAppleProfileUUID == nil && p.ResendWindowsProfileUUID == nil {
+		return nil
+	}
+
+	if p.ResendAppleProfileUUID != nil {
+		prof, err := svc.ds.GetMDMAppleConfigProfile(ctx, *p.ResendAppleProfileUUID)
+		if err != nil {
+			return ctxerr.Wrap(ctx, err, "get apple config profile by uuid")
+		}
+		p.ResendConfigurationProfile = &fleet.PolicyProfile{
+			UUID: prof.ProfileUUID,
+			Name: prof.Name,
+		}
+		return nil
+	}
+
+	prof, err := svc.ds.GetMDMWindowsConfigProfile(ctx, *p.ResendWindowsProfileUUID)
+	if err != nil {
+		return ctxerr.Wrap(ctx, err, "get windows config profile by uuid")
+	}
+	p.ResendConfigurationProfile = &fleet.PolicyProfile{
+		UUID: prof.ProfileUUID,
+		Name: prof.Name,
+	}
+
+	return nil
+}
+
+func (svc *Service) populatePolicyPatchSoftware(ctx context.Context, p *fleet.Policy) error {
+	if p.PatchSoftwareTitleID != nil {
+		installerMetadata, err := svc.ds.GetSoftwareInstallerMetadataByTeamAndTitleID(ctx, p.TeamID, *p.PatchSoftwareTitleID, false)
+		if err != nil {
+			return ctxerr.Wrap(ctx, err, "get software installer metadata by title id")
+		}
+		// SoftwareInstallerID intentionally omitted — patch policies target FMA
+		// titles (single installer per title) so per-package pinning doesn't apply.
+		p.PatchSoftware = &fleet.PolicySoftwareTitle{
+			SoftwareTitleID: *installerMetadata.TitleID,
+			Name:            installerMetadata.SoftwareTitle,
+			DisplayName:     installerMetadata.DisplayName,
+		}
+		return nil
+	}
+	return nil
+}
+
+func getPolicySoftwareTitleIconURL(teamID, titleID uint) string {
+	icon := fleet.SoftwareTitleIcon{TeamID: teamID, SoftwareTitleID: titleID}
+	return icon.IconUrl()
+}
+
+// populateSoftwareIconURLs sets the IconURL on each policy's software automation
+// when the software title has an icon to serve: a custom icon uploaded for the
+// title, or a VPP app (whose icon endpoint redirects to the App Store icon).
+// Otherwise the IconURL is left nil.
+func (svc *Service) populateSoftwareIconURLs(ctx context.Context, policies []*fleet.Policy) error {
+	titleIDsByTeam := make(map[uint]map[uint]struct{})
+	for _, p := range policies {
+		// Merged team-policy lists can include inherited/global policies (nil TeamID).
+		// They should not have software automation, so skip them.
+		if p.TeamID == nil {
+			continue
+		}
+		teamID := *p.TeamID
+		for _, t := range []*fleet.PolicySoftwareTitle{p.InstallSoftware, p.PatchSoftware} {
+			if t == nil {
+				continue
+			}
+			if titleIDsByTeam[teamID] == nil {
+				titleIDsByTeam[teamID] = make(map[uint]struct{})
+			}
+			titleIDsByTeam[teamID][t.SoftwareTitleID] = struct{}{}
+		}
+	}
+	if len(titleIDsByTeam) == 0 {
+		return nil
+	}
+
+	iconsByTeam := make(map[uint]map[uint]fleet.SoftwareTitleIcon, len(titleIDsByTeam))
+	for teamID, set := range titleIDsByTeam {
+		titleIDs := slices.Collect(maps.Keys(set))
+		icons, err := svc.ds.GetSoftwareIconsByTeamAndTitleIds(ctx, teamID, titleIDs)
+		if err != nil {
+			return ctxerr.Wrap(ctx, err, "get software icons for policies")
+		}
+		iconsByTeam[teamID] = icons
+	}
+
+	for _, p := range policies {
+		if p.TeamID == nil {
+			continue
+		}
+		teamID := *p.TeamID
+		icons := iconsByTeam[teamID]
+
+		if t := p.InstallSoftware; t != nil {
+			_, hasCustomIcon := icons[t.SoftwareTitleID]
+			// VPP apps always have an App Store icon the icon endpoint redirects
+			// to (see getPolicySoftwareTitleIconURL), so it's safe to point at it
+			// without risking a 404.
+			if hasCustomIcon || p.VPPAppsTeamsID != nil {
+				t.IconURL = new(getPolicySoftwareTitleIconURL(teamID, t.SoftwareTitleID))
+			}
+		}
+
+		if t := p.PatchSoftware; t != nil {
+			// Patch software is always a package installer (never a VPP app), so
+			// it only gets an icon URL when a custom icon was uploaded.
+			if _, ok := icons[t.SoftwareTitleID]; ok {
+				t.IconURL = new(getPolicySoftwareTitleIconURL(teamID, t.SoftwareTitleID))
+			}
+		}
+	}
+	return nil
+}
+
 func (svc *Service) newTeamPolicyPayloadToPolicyPayload(ctx context.Context, teamID uint, p fleet.NewTeamPolicyPayload) (fleet.PolicyPayload, error) {
-	softwareInstallerID, vppAppsTeamsID, err := svc.getInstallerOrVPPAppForTitle(ctx, &teamID, p.SoftwareTitleID)
+	policyType := fleet.PolicyTypeDynamic
+
+	if p.Type != nil && *p.Type == fleet.PolicyTypePatch {
+		policyType = fleet.PolicyTypePatch
+	}
+
+	softwareInstallerID, vppAppsTeamsID, err := svc.getInstallerOrVPPAppForTitle(ctx, &teamID, p.SoftwareTitleID, p.SoftwareInstallerID)
 	if err != nil {
 		return fleet.PolicyPayload{}, err
 	}
+
+	// Continuous automations must be enabled so the patch policy keeps retrying until the app is closed.
+	if p.PatchWhenClosed && !p.ContinuousAutomationsEnabled {
+		return fleet.PolicyPayload{}, &fleet.BadRequestError{Message: errPatchWhenClosedRequiresContinuousAutomations}
+	}
+	if p.NotifyBeforePatching && !p.ContinuousAutomationsEnabled {
+		return fleet.PolicyPayload{}, &fleet.BadRequestError{Message: errNotifyBeforePatchingRequiresContinuousAutomations}
+	}
+	if p.PatchDeadline && !p.ContinuousAutomationsEnabled {
+		return fleet.PolicyPayload{}, &fleet.BadRequestError{Message: errPatchDeadlineRequiresContinuousAutomations}
+	}
+
+	// The policy's platform is generated from the installer down in the datastore, so check the installer here.
+	if (p.NotifyBeforePatching || p.PatchDeadline) && p.PatchSoftwareTitleID != nil {
+		installer, err := svc.ds.GetSoftwareInstallerMetadataByTeamAndTitleID(ctx, &teamID, *p.PatchSoftwareTitleID, false)
+		if err != nil {
+			return fleet.PolicyPayload{}, ctxerr.Wrap(ctx, err, "getting installer for notify before patching")
+		}
+		if installer.Platform != "darwin" {
+			if p.PatchDeadline {
+				return fleet.PolicyPayload{}, &fleet.BadRequestError{Message: fleet.ErrPolicyPatchDeadlineRequiresMacOS.Error()}
+			}
+			return fleet.PolicyPayload{}, &fleet.BadRequestError{Message: fleet.ErrPolicyNotifyBeforePatchingRequiresMacOS.Error()}
+		}
+	}
+
 	return fleet.PolicyPayload{
-		QueryID:               p.QueryID,
-		Name:                  p.Name,
-		Query:                 p.Query,
-		Critical:              p.Critical,
-		Description:           p.Description,
-		Resolution:            p.Resolution,
-		Platform:              p.Platform,
-		CalendarEventsEnabled: p.CalendarEventsEnabled,
-		SoftwareInstallerID:   softwareInstallerID,
-		VPPAppsTeamsID:        vppAppsTeamsID,
-		ScriptID:              p.ScriptID,
-		LabelsIncludeAny:      p.LabelsIncludeAny,
-		LabelsExcludeAny:      p.LabelsExcludeAny,
+		Name:                         p.Name,
+		Query:                        p.Query,
+		Critical:                     p.Critical,
+		Description:                  p.Description,
+		Resolution:                   p.Resolution,
+		Platform:                     p.Platform,
+		CalendarEventsEnabled:        p.CalendarEventsEnabled,
+		SoftwareInstallerID:          softwareInstallerID,
+		VPPAppsTeamsID:               vppAppsTeamsID,
+		ScriptID:                     p.ScriptID,
+		LabelsIncludeAny:             p.LabelsIncludeAny,
+		LabelsIncludeAll:             p.LabelsIncludeAll,
+		LabelsExcludeAny:             p.LabelsExcludeAny,
+		LabelsExcludeAll:             p.LabelsExcludeAll,
+		ConditionalAccessEnabled:     p.ConditionalAccessEnabled,
+		Hidden:                       p.Hidden,
+		ContinuousAutomationsEnabled: p.ContinuousAutomationsEnabled,
+		PatchWhenClosed:              p.PatchWhenClosed,
+		NotifyBeforePatching:         p.NotifyBeforePatching,
+		PatchDeadline:                p.PatchDeadline,
+		ForcePatch:                   p.ForcePatch,
+		Type:                         policyType,
+		PatchSoftwareTitleID:         p.PatchSoftwareTitleID,
+		ProfileUUID:                  p.ProfileUUID,
 	}, nil
 }
 
@@ -175,42 +402,7 @@ func (svc *Service) newTeamPolicyPayloadToPolicyPayload(ctx context.Context, tea
 // List
 /////////////////////////////////////////////////////////////////////////////////
 
-type listTeamPoliciesRequest struct {
-	TeamID                  uint                 `url:"team_id"`
-	Opts                    fleet.ListOptions    `url:"list_options"`
-	InheritedPage           uint                 `query:"inherited_page,optional"`
-	InheritedPerPage        uint                 `query:"inherited_per_page,optional"`
-	InheritedOrderDirection fleet.OrderDirection `query:"inherited_order_direction,optional"`
-	InheritedOrderKey       string               `query:"inherited_order_key,optional"`
-	MergeInherited          bool                 `query:"merge_inherited,optional"`
-}
-
-type listTeamPoliciesResponse struct {
-	Policies          []*fleet.Policy `json:"policies,omitempty"`
-	InheritedPolicies []*fleet.Policy `json:"inherited_policies,omitempty"`
-	Err               error           `json:"error,omitempty"`
-}
-
-func (r listTeamPoliciesResponse) Error() error { return r.Err }
-
-func listTeamPoliciesEndpoint(ctx context.Context, request interface{}, svc fleet.Service) (fleet.Errorer, error) {
-	req := request.(*listTeamPoliciesRequest)
-
-	inheritedListOptions := fleet.ListOptions{
-		Page:           req.InheritedPage,
-		PerPage:        req.InheritedPerPage,
-		OrderDirection: req.InheritedOrderDirection,
-		OrderKey:       req.InheritedOrderKey,
-	}
-
-	tmPols, inheritedPols, err := svc.ListTeamPolicies(ctx, req.TeamID, req.Opts, inheritedListOptions, req.MergeInherited)
-	if err != nil {
-		return listTeamPoliciesResponse{Err: err}, nil
-	}
-	return listTeamPoliciesResponse{Policies: tmPols, InheritedPolicies: inheritedPols}, nil
-}
-
-func (svc *Service) ListTeamPolicies(ctx context.Context, teamID uint, opts fleet.ListOptions, iopts fleet.ListOptions, mergeInherited bool) (teamPolicies, inheritedPolicies []*fleet.Policy, err error) {
+func (svc *Service) ListTeamPolicies(ctx context.Context, teamID uint, opts fleet.ListOptions, iopts fleet.ListOptions, mergeInherited bool, automationType fleet.PolicyAutomationType, platform string) (teamPolicies, inheritedPolicies []*fleet.Policy, err error) {
 	if err := svc.authz.Authorize(ctx, &fleet.Policy{
 		PolicyData: fleet.PolicyData{
 			TeamID: ptr.Uint(teamID),
@@ -219,37 +411,44 @@ func (svc *Service) ListTeamPolicies(ctx context.Context, teamID uint, opts flee
 		return nil, nil, err
 	}
 
+	if err := fleet.ValidatePolicyPlatformFilter(platform); err != nil {
+		return nil, nil, ctxerr.Wrap(ctx, err)
+	}
+
 	if teamID > 0 {
-		if _, err := svc.ds.Team(ctx, teamID); err != nil {
+		if _, err := svc.ds.TeamLite(ctx, teamID); err != nil { // TODO see if we can use TeamExists here instead
 			return nil, nil, ctxerr.Wrapf(ctx, err, "loading team %d", teamID)
 		}
 	}
 
 	if mergeInherited {
-		policies, err := svc.ds.ListMergedTeamPolicies(ctx, teamID, opts)
+		policies, err := svc.ds.ListMergedTeamPolicies(ctx, teamID, opts, automationType, platform)
+		if err != nil {
+			return nil, nil, err
+		}
 		for i := range policies {
-			if err := svc.populatePolicyInstallSoftware(ctx, policies[i]); err != nil {
-				return nil, nil, ctxerr.Wrapf(ctx, err, "populate install_software for policy_id: %d", policies[i].ID)
-			}
-			if err := svc.populatePolicyRunScript(ctx, policies[i]); err != nil {
-				return nil, nil, ctxerr.Wrapf(ctx, err, "populate run_script for policy_id: %d", policies[i].ID)
+			if err := svc.populateAutomationsForTeamPolicy(ctx, policies[i]); err != nil {
+				return nil, nil, ctxerr.Wrapf(ctx, err, "populate automations for policy_id: %d", policies[i].ID)
 			}
 		}
-		return policies, nil, err
+		if err := svc.populateSoftwareIconURLs(ctx, policies); err != nil {
+			return nil, nil, ctxerr.Wrap(ctx, err, "populate software icon urls")
+		}
+		return policies, nil, nil
 	}
 
-	teamPolicies, inheritedPolicies, err = svc.ds.ListTeamPolicies(ctx, teamID, opts, iopts)
+	teamPolicies, inheritedPolicies, err = svc.ds.ListTeamPolicies(ctx, teamID, opts, iopts, automationType, platform)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	for i := range teamPolicies {
-		if err := svc.populatePolicyInstallSoftware(ctx, teamPolicies[i]); err != nil {
-			return nil, nil, ctxerr.Wrapf(ctx, err, "populate install_software for policy_id: %d", teamPolicies[i].ID)
+		if err := svc.populateAutomationsForTeamPolicy(ctx, teamPolicies[i]); err != nil {
+			return nil, nil, ctxerr.Wrapf(ctx, err, "populate automations for policy_id: %d", teamPolicies[i].ID)
 		}
-		if err := svc.populatePolicyRunScript(ctx, teamPolicies[i]); err != nil {
-			return nil, nil, ctxerr.Wrapf(ctx, err, "populate run_script for policy_id: %d", teamPolicies[i].ID)
-		}
+	}
+	if err := svc.populateSoftwareIconURLs(ctx, teamPolicies); err != nil {
+		return nil, nil, ctxerr.Wrap(ctx, err, "populate software icon urls")
 	}
 
 	return teamPolicies, inheritedPolicies, nil
@@ -259,76 +458,55 @@ func (svc *Service) ListTeamPolicies(ctx context.Context, teamID uint, opts flee
 // Count
 /////////////////////////////////////////////////////////////////////////////////
 
-type countTeamPoliciesRequest struct {
-	ListOptions    fleet.ListOptions `url:"list_options"`
-	TeamID         uint              `url:"team_id"`
-	MergeInherited bool              `query:"merge_inherited,optional"`
-}
-
-type countTeamPoliciesResponse struct {
-	Count int   `json:"count"`
-	Err   error `json:"error,omitempty"`
-}
-
-func (r countTeamPoliciesResponse) Error() error { return r.Err }
-
-func countTeamPoliciesEndpoint(ctx context.Context, request interface{}, svc fleet.Service) (fleet.Errorer, error) {
-	req := request.(*countTeamPoliciesRequest)
-	resp, err := svc.CountTeamPolicies(ctx, req.TeamID, req.ListOptions.MatchQuery, req.MergeInherited)
-	if err != nil {
-		return countTeamPoliciesResponse{Err: err}, nil
-	}
-	return countTeamPoliciesResponse{Count: resp}, nil
-}
-
-func (svc *Service) CountTeamPolicies(ctx context.Context, teamID uint, matchQuery string, mergeInherited bool) (int, error) {
+func (svc *Service) CountTeamPolicies(ctx context.Context, teamID uint, matchQuery string, mergeInherited bool, automationType fleet.PolicyAutomationType, platform string) (int, int, error) {
 	if err := svc.authz.Authorize(ctx, &fleet.Policy{
 		PolicyData: fleet.PolicyData{
 			TeamID: ptr.Uint(teamID),
 		},
 	}, fleet.ActionRead); err != nil {
-		return 0, err
+		return 0, 0, err
+	}
+
+	if err := fleet.ValidatePolicyPlatformFilter(platform); err != nil {
+		return 0, 0, ctxerr.Wrap(ctx, err)
 	}
 
 	if teamID > 0 {
-		if _, err := svc.ds.Team(ctx, teamID); err != nil {
-			return 0, ctxerr.Wrapf(ctx, err, "loading team %d", teamID)
+		if _, err := svc.ds.TeamLite(ctx, teamID); err != nil { // TODO see if we can use TeamExists here instead
+			return 0, 0, ctxerr.Wrapf(ctx, err, "loading team %d", teamID)
 		}
 	}
 
 	if mergeInherited {
-		return svc.ds.CountMergedTeamPolicies(ctx, teamID, matchQuery)
+		count, err := svc.ds.CountMergedTeamPolicies(ctx, teamID, matchQuery, automationType, platform)
+		if err != nil {
+			return 0, 0, err
+		}
+		// CountPolicies ignores automationType when teamID is nil, so the
+		// inherited count would be wrong (too high) when an automation filter
+		// is active. Short-circuit to 0 in that case.
+		if automationType != "" {
+			return count, 0, nil
+		}
+		inheritedCount, err := svc.ds.CountPolicies(ctx, nil, matchQuery, automationType, platform)
+		if err != nil {
+			return 0, 0, err
+		}
+		return count, inheritedCount, nil
 	}
 
-	return svc.ds.CountPolicies(ctx, &teamID, matchQuery)
+	count, err := svc.ds.CountPolicies(ctx, &teamID, matchQuery, automationType, platform)
+	if err != nil {
+		return 0, 0, err
+	}
+	return count, 0, nil
 }
 
 /////////////////////////////////////////////////////////////////////////////////
 // Get by id
 /////////////////////////////////////////////////////////////////////////////////
 
-type getTeamPolicyByIDRequest struct {
-	TeamID   uint `url:"team_id"`
-	PolicyID uint `url:"policy_id"`
-}
-
-type getTeamPolicyByIDResponse struct {
-	Policy *fleet.Policy `json:"policy"`
-	Err    error         `json:"error,omitempty"`
-}
-
-func (r getTeamPolicyByIDResponse) Error() error { return r.Err }
-
-func getTeamPolicyByIDEndpoint(ctx context.Context, request interface{}, svc fleet.Service) (fleet.Errorer, error) {
-	req := request.(*getTeamPolicyByIDRequest)
-	teamPolicy, err := svc.GetTeamPolicyByIDQueries(ctx, req.TeamID, req.PolicyID)
-	if err != nil {
-		return getTeamPolicyByIDResponse{Err: err}, nil
-	}
-	return getTeamPolicyByIDResponse{Policy: teamPolicy}, nil
-}
-
-func (svc Service) GetTeamPolicyByIDQueries(ctx context.Context, teamID uint, policyID uint) (*fleet.Policy, error) {
+func (svc Service) GetTeamPolicyByID(ctx context.Context, teamID uint, policyID uint) (*fleet.Policy, error) {
 	if err := svc.authz.Authorize(ctx, &fleet.Policy{
 		PolicyData: fleet.PolicyData{
 			TeamID: ptr.Uint(teamID),
@@ -342,11 +520,11 @@ func (svc Service) GetTeamPolicyByIDQueries(ctx context.Context, teamID uint, po
 		return nil, err
 	}
 
-	if err := svc.populatePolicyInstallSoftware(ctx, teamPolicy); err != nil {
-		return nil, ctxerr.Wrap(ctx, err, "populate install_software")
+	if err := svc.populateAutomationsForTeamPolicy(ctx, teamPolicy); err != nil {
+		return nil, ctxerr.Wrap(ctx, err, "populate automations")
 	}
-	if err := svc.populatePolicyRunScript(ctx, teamPolicy); err != nil {
-		return nil, ctxerr.Wrap(ctx, err, "populate run_script")
+	if err := svc.populateSoftwareIconURLs(ctx, []*fleet.Policy{teamPolicy}); err != nil {
+		return nil, ctxerr.Wrap(ctx, err, "populate software icon urls")
 	}
 
 	return teamPolicy, nil
@@ -355,27 +533,6 @@ func (svc Service) GetTeamPolicyByIDQueries(ctx context.Context, teamID uint, po
 /////////////////////////////////////////////////////////////////////////////////
 // Delete
 /////////////////////////////////////////////////////////////////////////////////
-
-type deleteTeamPoliciesRequest struct {
-	TeamID uint   `url:"team_id"`
-	IDs    []uint `json:"ids"`
-}
-
-type deleteTeamPoliciesResponse struct {
-	Deleted []uint `json:"deleted,omitempty"`
-	Err     error  `json:"error,omitempty"`
-}
-
-func (r deleteTeamPoliciesResponse) Error() error { return r.Err }
-
-func deleteTeamPoliciesEndpoint(ctx context.Context, request interface{}, svc fleet.Service) (fleet.Errorer, error) {
-	req := request.(*deleteTeamPoliciesRequest)
-	resp, err := svc.DeleteTeamPolicies(ctx, req.TeamID, req.IDs)
-	if err != nil {
-		return deleteTeamPoliciesResponse{Err: err}, nil
-	}
-	return deleteTeamPoliciesResponse{Deleted: resp}, nil
-}
 
 func (svc Service) DeleteTeamPolicies(ctx context.Context, teamID uint, ids []uint) ([]uint, error) {
 	if err := svc.authz.Authorize(ctx, &fleet.Policy{
@@ -387,7 +544,7 @@ func (svc Service) DeleteTeamPolicies(ctx context.Context, teamID uint, ids []ui
 	}
 
 	if teamID > 0 {
-		if _, err := svc.ds.Team(ctx, teamID); err != nil {
+		if _, err := svc.ds.TeamLite(ctx, teamID); err != nil { // TODO see if we can use TeamExists here instead
 			return nil, ctxerr.Wrapf(ctx, err, "loading team %d", teamID)
 		}
 	}
@@ -403,7 +560,7 @@ func (svc Service) DeleteTeamPolicies(ctx context.Context, teamID uint, ids []ui
 	for _, policy := range policiesByID {
 		if t := policy.PolicyData.TeamID; t == nil || *t != teamID {
 			return nil, authz.ForbiddenWithInternal(
-				fmt.Sprintf("attempting to delete policy that does not belong to team %s", strconv.Itoa(int(teamID))),
+				fmt.Sprintf("attempting to delete policy that does not belong to fleet %s", strconv.Itoa(int(teamID))),
 				authz.UserFromContext(ctx),
 				policy,
 				fleet.ActionWrite,
@@ -415,16 +572,52 @@ func (svc Service) DeleteTeamPolicies(ctx context.Context, teamID uint, ids []ui
 	if err != nil {
 		return nil, err
 	}
+	// The datastore only marks the policies; the schedule removes their per-host rows and then the policies.
+	svc.TriggerPolicyMembershipCleanup(ctx)
+
+	if teamID == 0 {
+		noTeamID := int64(0)
+		for _, id := range deletedIDs {
+			if err := svc.NewActivity(
+				ctx,
+				authz.UserFromContext(ctx),
+				fleet.ActivityTypeDeletedPolicy{
+					ID:       id,
+					Name:     policiesByID[id].Name,
+					TeamID:   &noTeamID,
+					TeamName: nil,
+				},
+			); err != nil {
+				return nil, ctxerr.Wrap(ctx, err, "create activity for no-team policy deletion")
+			}
+		}
+		return ids, nil
+	}
 
 	// Note: Issue #4191 proposes that we move to SQL transactions for actions so that we can
 	// rollback an action in the event of an error writing the associated activity
+
+	var teamName *string
+	if teamID != 0 {
+		if svc.EnterpriseOverrides != nil && svc.EnterpriseOverrides.TeamByIDOrName != nil {
+			team, err := svc.EnterpriseOverrides.TeamByIDOrName(ctx, &teamID, nil)
+			if err != nil {
+				return nil, ctxerr.Wrap(ctx, err, "fetching team details")
+			}
+			teamName = &team.Name
+		}
+	}
+
 	for _, id := range deletedIDs {
+		teamIDPtr := int64(teamID)
 		if err := svc.NewActivity(
 			ctx,
 			authz.UserFromContext(ctx),
 			fleet.ActivityTypeDeletedPolicy{
-				ID:   id,
-				Name: policiesByID[id].Name,
+				ID:       id,
+				Name:     policiesByID[id].Name,
+				TeamID:   &teamIDPtr,
+				TeamName: teamName,
 			},
 		); err != nil {
 			return nil, ctxerr.Wrap(ctx, err, "create activity for policy deletion")
@@ -437,28 +630,6 @@ func (svc Service) DeleteTeamPolicies(ctx context.Context, teamID uint, ids []ui
 /////////////////////////////////////////////////////////////////////////////////
 // Modify
 /////////////////////////////////////////////////////////////////////////////////
-
-type modifyTeamPolicyRequest struct {
-	TeamID   uint `url:"team_id"`
-	PolicyID uint `url:"policy_id"`
-	fleet.ModifyPolicyPayload
-}
-
-type modifyTeamPolicyResponse struct {
-	Policy *fleet.Policy `json:"policy,omitempty"`
-	Err    error         `json:"error,omitempty"`
-}
-
-func (r modifyTeamPolicyResponse) Error() error { return r.Err }
-
-func modifyTeamPolicyEndpoint(ctx context.Context, request interface{}, svc fleet.Service) (fleet.Errorer, error) {
-	req := request.(*modifyTeamPolicyRequest)
-	resp, err := svc.ModifyTeamPolicy(ctx, req.TeamID, req.PolicyID, req.ModifyPolicyPayload)
-	if err != nil {
-		return modifyTeamPolicyResponse{Err: err}, nil
-	}
-	return modifyTeamPolicyResponse{Policy: resp}, nil
-}
 
 func (svc *Service) ModifyTeamPolicy(ctx context.Context, teamID uint, id uint, p fleet.ModifyPolicyPayload) (*fleet.Policy, error) {
 	return svc.modifyPolicy(ctx, &teamID, id, p)
@@ -484,15 +655,72 @@ func (svc *Service) modifyPolicy(ctx context.Context, teamID *uint, id uint, p f
 
 	if ok := checkTeamID(teamID, policy); !ok {
 		return nil, ctxerr.Wrap(ctx, &fleet.BadRequestError{
-			Message:     "policy does not belong to team/global",
+			Message:     "policy does not belong to fleet/global",
 			InternalErr: fmt.Errorf("teamID: %+v, policy: %+v", teamID, policy),
 		})
 	}
 
+	if err := normalizePatchPolicyUpdate(policy, &p); err != nil {
+		return nil, ctxerr.Wrap(ctx, err, "patch policy fields")
+	}
+	automationsBefore := policy.Automations()
+	webhookOrTicketBefore := policy.WebhooksAndTicketsEnabled
+	webhookOrTicketAfter := webhookOrTicketBefore
+	if p.AutomationType.Valid {
+		if err := checkAutomationTypeLicense(ctx, &p.AutomationType.Value); err != nil {
+			return nil, err
+		}
+	}
+	if p.AutomationType.Set {
+		if webhookOrTicketAfter, err = applyAutomationType(teamID, &p); err != nil {
+			return nil, ctxerr.Wrap(ctx, err, "apply automation type")
+		}
+	}
+
+	if p.ConditionalAccessEnabled != nil && *p.ConditionalAccessEnabled && teamID == nil {
+		return nil, ctxerr.Wrap(ctx, &fleet.BadRequestError{
+			Message: fmt.Sprintf(`policy payload verification: %s`, errPolicyAllFleetsForConditionalAccess),
+		})
+	}
+
+	if p.ContinuousAutomationsEnabled != nil && *p.ContinuousAutomationsEnabled && teamID == nil {
+		return nil, ctxerr.Wrap(ctx, &fleet.BadRequestError{
+			Message: fmt.Sprintf(`policy payload verification: %s`, errPolicyAllFleetsForContinuousAutomations),
+		})
+	}
+
+	// Only reject an actual profile assignment. An explicit null/empty value means
+	// "unset the profile", which is a no-op on a global policy (clients such as the
+	// UI send the full payload, including profile_uuid: null).
+	if p.ProfileUUID.Set && p.ProfileUUID.Valid && p.ProfileUUID.Value != "" && teamID == nil {
+		return nil, ctxerr.Wrap(ctx, &fleet.BadRequestError{
+			Message: fmt.Sprintf("policy payload verification: %s", errPolicyAllFleetsForProfiles),
+		})
+	}
+
+	if p.ScriptID.Set && p.ScriptID.Valid && p.ScriptID.Value != 0 && teamID == nil {
+		return nil, ctxerr.Wrap(ctx, &fleet.BadRequestError{
+			Message: fmt.Sprintf("policy payload verification: %s", errPolicyAllFleetsForScripts),
+		})
+	}
+
+	p.Type = policy.Type
 	if err := p.Verify(); err != nil {
 		return nil, ctxerr.Wrap(ctx, &fleet.BadRequestError{
 			Message: fmt.Sprintf("policy payload verification: %s", err),
 		})
+	}
+
+	if (len(p.LabelsIncludeAll) > 0 || len(p.LabelsExcludeAll) > 0 || len(p.LabelsIncludeAny) > 0 || len(p.LabelsExcludeAny) > 0) && !license.IsPremium(ctx) {
+		return nil, fleet.ErrMissingLicense
+	}
+
+	if p.ProfileUUID.Valid && p.ProfileUUID.Value != "" && !license.IsPremium(ctx) {
+		return nil, fleet.ErrMissingLicense
+	}
+
+	if err := verifyLabelsToAssociate(ctx, svc.ds, teamID, slices.Concat(p.LabelsIncludeAny, p.LabelsIncludeAll, p.LabelsExcludeAny, p.LabelsExcludeAll), authz.UserFromContext(ctx)); err != nil {
+		return nil, ctxerr.Wrap(ctx, err, "verify labels to associate")
 	}
 
 	var removeAllMemberships bool
@@ -525,12 +753,74 @@ func (svc *Service) modifyPolicy(ctx context.Context, teamID *uint, id uint, p f
 	if p.CalendarEventsEnabled != nil {
 		policy.CalendarEventsEnabled = *p.CalendarEventsEnabled
 	}
-	if removeStats {
-		policy.FailingHostCount = 0
-		policy.PassingHostCount = 0
+	if p.ConditionalAccessEnabled != nil {
+		policy.ConditionalAccessEnabled = *p.ConditionalAccessEnabled
+	}
+	if p.Hidden != nil {
+		policy.Hidden = *p.Hidden
+	}
+	policy.WebhooksAndTicketsEnabled = webhookOrTicketAfter
+	if p.ContinuousAutomationsEnabled != nil {
+		policy.ContinuousAutomationsEnabled = *p.ContinuousAutomationsEnabled
+	}
+	forcePatch := ptr.ValOrZero(p.ForcePatch)
+	patchWhenClosed := policy.PatchWhenClosed
+	notifyBeforePatching := policy.NotifyBeforePatching
+	patchDeadline := policy.PatchDeadline
+	// Turn off the patch options read from the database, options sent in the request are applied next.
+	if forcePatch {
+		patchWhenClosed = false
+		notifyBeforePatching = false
+		patchDeadline = false
+	}
+	if p.PatchWhenClosed != nil {
+		patchWhenClosed = *p.PatchWhenClosed
+	}
+	if p.NotifyBeforePatching != nil {
+		notifyBeforePatching = *p.NotifyBeforePatching
+	}
+	if p.PatchDeadline != nil {
+		patchDeadline = *p.PatchDeadline
+	}
+	if fleet.PatchOptionsConflict(patchWhenClosed, notifyBeforePatching, patchDeadline, forcePatch) {
+		return nil, ctxerr.Wrap(ctx, fleet.NewUserMessageError(fleet.ErrPolicyPatchOptionsMutuallyExclusive, http.StatusUnprocessableEntity))
+	}
+
+	if notifyBeforePatching && policy.Platform != "darwin" {
+		return nil, ctxerr.Wrap(ctx, &fleet.BadRequestError{Message: fleet.ErrPolicyNotifyBeforePatchingRequiresMacOS.Error()})
+	}
+	if patchDeadline && policy.Platform != "darwin" {
+		return nil, ctxerr.Wrap(ctx, &fleet.BadRequestError{Message: fleet.ErrPolicyPatchDeadlineRequiresMacOS.Error()})
+	}
+	// patch_when_closed needs continuous automations: reject an explicit false, otherwise force it on.
+	if patchWhenClosed && p.ContinuousAutomationsEnabled != nil && !*p.ContinuousAutomationsEnabled {
+		return nil, ctxerr.Wrap(ctx, &fleet.BadRequestError{Message: errPatchWhenClosedRequiresContinuousAutomations})
+	}
+	if notifyBeforePatching && p.ContinuousAutomationsEnabled != nil && !*p.ContinuousAutomationsEnabled {
+		return nil, ctxerr.Wrap(ctx, &fleet.BadRequestError{Message: errNotifyBeforePatchingRequiresContinuousAutomations})
+	}
+	if patchDeadline && p.ContinuousAutomationsEnabled != nil && !*p.ContinuousAutomationsEnabled {
+		return nil, ctxerr.Wrap(ctx, &fleet.BadRequestError{Message: errPatchDeadlineRequiresContinuousAutomations})
+	}
+	if patchWhenClosed || notifyBeforePatching || patchDeadline {
+		policy.ContinuousAutomationsEnabled = true
+	}
+	policy.PatchWhenClosed = patchWhenClosed
+	policy.NotifyBeforePatching = notifyBeforePatching
+	policy.PatchDeadline = patchDeadline
+	// A chosen package without a title has nothing to resolve against (the software block below
+	// only runs when the title is set), so reject it rather than silently ignore the choice.
+	if !p.SoftwareTitleID.Set && p.SoftwareInstallerID.Set && p.SoftwareInstallerID.Value != 0 {
+		return nil, ctxerr.Wrap(ctx, &fleet.BadRequestError{
+			Message: "software_package_id can only be set together with software_title_id",
+		})
 	}
 	if p.SoftwareTitleID.Set {
-		softwareInstallerID, vppAppsTeamsID, err := svc.getInstallerOrVPPAppForTitle(ctx, teamID, &p.SoftwareTitleID.Value)
+		var chosenInstallerID *uint
+		if p.SoftwareInstallerID.Set && p.SoftwareInstallerID.Value != 0 {
+			chosenInstallerID = &p.SoftwareInstallerID.Value
+		}
+		softwareInstallerID, vppAppsTeamsID, err := svc.getInstallerOrVPPAppForTitle(ctx, teamID, &p.SoftwareTitleID.Value, chosenInstallerID)
 		if err != nil {
 			return nil, err
 		}
@@ -560,41 +850,150 @@ func (svc *Service) modifyPolicy(ctx context.Context, teamID *uint, id uint, p f
 			policy.ScriptID = &p.ScriptID.Value
 		}
 	}
-	if p.LabelsIncludeAny != nil {
-		policy.LabelsIncludeAny = make([]fleet.LabelIdent, 0, len(p.LabelsIncludeAny))
-		for _, label := range p.LabelsIncludeAny {
-			policy.LabelsIncludeAny = append(policy.LabelsIncludeAny, fleet.LabelIdent{LabelName: label})
+	if p.ProfileUUID.Set {
+		// If the associated profile is changed (or it's set and the policy didn't have an
+		// associated profile) then we clear the results of the policy so that automation can
+		// be triggered upon failure.
+		if p.ProfileUUID.Value != "" &&
+			!ptr.Equal(policy.ResendAppleProfileUUID, &p.ProfileUUID.Value) &&
+			!ptr.Equal(policy.ResendWindowsProfileUUID, &p.ProfileUUID.Value) {
+			removeAllMemberships = true
+			removeStats = true
+		}
+
+		if err := policy.SetResendProfileUUID(p.ProfileUUID.Value); err != nil {
+			return nil, ctxerr.Wrap(ctx, err, "set resend configuration profile")
 		}
 	}
-	if p.LabelsExcludeAny != nil {
-		policy.LabelsExcludeAny = make([]fleet.LabelIdent, 0, len(p.LabelsExcludeAny))
-		for _, label := range p.LabelsExcludeAny {
-			policy.LabelsExcludeAny = append(policy.LabelsExcludeAny, fleet.LabelIdent{LabelName: label})
+	// If the client sent any of the label scope fields, treat all of them as authoritative
+	// for the policy's label state. Verify() enforces that at most one include scope and one
+	// exclude scope carry values (empty slices are allowed and just clear that scope), so the
+	// provided fields switch scope and clear the others. Sending none of them (all nil) leaves
+	// labels untouched.
+	if p.LabelsIncludeAny != nil || p.LabelsIncludeAll != nil || p.LabelsExcludeAny != nil || p.LabelsExcludeAll != nil {
+		labelsBefore := policyLabelScopes(policy)
+		policy.LabelsIncludeAny = fleet.LabelNamesToIdents(p.LabelsIncludeAny)
+		policy.LabelsIncludeAll = fleet.LabelNamesToIdents(p.LabelsIncludeAll)
+		policy.LabelsExcludeAny = fleet.LabelNamesToIdents(p.LabelsExcludeAny)
+		policy.LabelsExcludeAll = fleet.LabelNamesToIdents(p.LabelsExcludeAll)
+		// A label change leaves stale counts too, like a platform change.
+		if !maps.Equal(labelsBefore, policyLabelScopes(policy)) {
+			removeStats = true
+		}
+	}
+
+	if err := fleet.PolicyVerifyConditionalAccess(policy.ConditionalAccessEnabled, policy.Platform); err != nil {
+		return nil, ctxerr.Wrap(ctx, &fleet.BadRequestError{
+			Message: fmt.Sprintf("policy payload verification: %s", err),
+		})
+	}
+	if err := fleet.PolicyVerifyHidden(policy.Hidden, policy.ConditionalAccessEnabled); err != nil {
+		return nil, ctxerr.Wrap(ctx, &fleet.BadRequestError{
+			Message: fmt.Sprintf("policy payload verification: %s", err),
+		})
+	}
+	// Checked against the merged policy, not the payload: either the profile or the platform can
+	// be the field being changed, and both have to end up consistent.
+	if err := fleet.PolicyVerifyResendProfile(policy.ResendProfileUUID(), policy.Platform); err != nil {
+		return nil, ctxerr.Wrap(ctx, &fleet.BadRequestError{
+			Message: fmt.Sprintf("policy payload verification: %s", err),
+		})
+	}
+
+	if err := checkPolicyAutomations(teamID, automationsBefore, policy.Automations()); err != nil {
+		return nil, ctxerr.Wrap(ctx, err, "check policy automations")
+	}
+	if policy.WebhooksAndTicketsEnabled != webhookOrTicketBefore {
+		if err := svc.authorizeWebhookOrTicketChange(ctx, teamID); err != nil {
+			return nil, err
 		}
 	}
 
 	logging.WithExtras(ctx, "name", policy.Name, "sql", policy.Query)
 
+	if removeStats {
+		policy.FailingHostCount = 0
+		policy.PassingHostCount = 0
+		policy.HostCountUpdatedAt = nil
+	}
 	err = svc.ds.SavePolicy(ctx, policy, removeAllMemberships, removeStats)
 	if err != nil {
 		return nil, ctxerr.Wrap(ctx, err, "saving policy")
 	}
+	svc.TriggerPolicyMembershipCleanup(ctx)
 
-	if err := svc.populatePolicyInstallSoftware(ctx, policy); err != nil {
-		return nil, ctxerr.Wrap(ctx, err, "populate install_software")
+	if err := svc.populateAutomationsForTeamPolicy(ctx, policy); err != nil {
+		return nil, ctxerr.Wrap(ctx, err, "populate automations")
 	}
-	if err := svc.populatePolicyRunScript(ctx, policy); err != nil {
-		return nil, ctxerr.Wrap(ctx, err, "populate run_script")
+
+	if policy.Type == fleet.PolicyTypePatch && (policy.PatchWhenClosed || policy.NotifyBeforePatching || policy.PatchDeadline) && policy.PatchSoftwareTitleID != nil {
+		if err := svc.ds.ClearPreInstallQueryForTitle(ctx, ptr.ValOrZero(teamID), *policy.PatchSoftwareTitleID); err != nil {
+			return nil, ctxerr.Wrap(ctx, err, "clear pre-install query for title")
+		}
+	}
+
+	if teamID == nil {
+		globalTeamID := int64(-1)
+		if err := svc.NewActivity(
+			ctx,
+			authz.UserFromContext(ctx),
+			fleet.ActivityTypeEditedPolicy{
+				ID:       policy.ID,
+				Name:     policy.Name,
+				TeamID:   &globalTeamID,
+				TeamName: nil,
+			},
+		); err != nil {
+			return nil, ctxerr.Wrap(ctx, err, "create activity for global policy modification")
+		}
+		return policy, nil
+	}
+
+	// Add a special case for handling "No Team" (teamID = 0) in ModifyTeamPolicy
+	if *teamID == 0 {
+		noTeamID := int64(0)
+		if err := svc.NewActivity(
+			ctx,
+			authz.UserFromContext(ctx),
+			fleet.ActivityTypeEditedPolicy{
+				ID:       policy.ID,
+				Name:     policy.Name,
+				TeamID:   &noTeamID,
+				TeamName: nil,
+			},
+		); err != nil {
+			return nil, ctxerr.Wrap(ctx, err, "create activity for no-team policy modification")
+		}
+		return policy, nil
 	}
 
 	// Note: Issue #4191 proposes that we move to SQL transactions for actions so that we can
 	// rollback an action in the event of an error writing the associated activity
+
+	var teamName *string
+	if *teamID != 0 {
+		if svc.EnterpriseOverrides != nil && svc.EnterpriseOverrides.TeamByIDOrName != nil {
+			team, err := svc.EnterpriseOverrides.TeamByIDOrName(ctx, teamID, nil)
+			if err != nil {
+				return nil, ctxerr.Wrap(ctx, err, "fetching team details")
+			}
+			teamName = &team.Name
+		}
+	}
+
+	// Convert *uint to *int64 for the activity
+	var activityTeamID *int64
+	teamIDInt64 := int64(*teamID)
+	activityTeamID = &teamIDInt64
+
 	if err := svc.NewActivity(
 		ctx,
 		authz.UserFromContext(ctx),
 		fleet.ActivityTypeEditedPolicy{
-			ID:   policy.ID,
-			Name: policy.Name,
+			ID:       policy.ID,
+			Name:     policy.Name,
+			TeamID:   activityTeamID,
+			TeamName: teamName,
 		},
 	); err != nil {
 		return nil, ctxerr.Wrap(ctx, err, "create activity for policy modification")
@@ -603,13 +1002,17 @@ func (svc *Service) modifyPolicy(ctx context.Context, teamID *uint, id uint, p f
 	return policy, nil
 }
 
-func (svc *Service) getInstallerOrVPPAppForTitle(ctx context.Context, teamID *uint, softwareTitleID *uint) (installerID *uint, vppAppsTeamsID *uint, err error) {
-	if softwareTitleID == nil {
-		return nil, nil, nil
-	}
+func (svc *Service) getInstallerOrVPPAppForTitle(ctx context.Context, teamID *uint, softwareTitleID *uint, chosenInstallerID *uint) (installerID *uint, vppAppsTeamsID *uint, err error) {
+	installerChosen := chosenInstallerID != nil && *chosenInstallerID != 0
 
-	// If *p.SoftwareTitleID with value 0 is used to unset the current installer from the policy.
-	if *softwareTitleID == 0 {
+	// SoftwareTitleID value 0 (or nil) unsets the current installer from the policy. A chosen
+	// installer without a title has nothing to resolve against, so reject it rather than silently drop it.
+	if softwareTitleID == nil || *softwareTitleID == 0 {
+		if installerChosen {
+			return nil, nil, ctxerr.Wrap(ctx, &fleet.BadRequestError{
+				Message: "software_package_id can only be set together with software_title_id",
+			})
+		}
 		return nil, nil, nil
 	}
 
@@ -619,35 +1022,75 @@ func (svc *Service) getInstallerOrVPPAppForTitle(ctx context.Context, teamID *ui
 		})
 	}
 
+	// When the caller selects a specific package, honor it. A chosen installer is always a custom
+	// package (VPP apps have no per-package selection). Validate it against the title's active
+	// packages so it belongs to this title/team and isn't an inactive row.
+	if installerChosen {
+		pkgs, err := svc.ds.GetSoftwarePackagesByTeamAndTitleID(ctx, teamID, *softwareTitleID)
+		if err != nil {
+			return nil, nil, ctxerr.Wrap(ctx, err, "list packages for chosen policy installer")
+		}
+		for _, p := range pkgs {
+			if p.InstallerID == *chosenInstallerID {
+				return new(*chosenInstallerID), nil, nil
+			}
+		}
+		return nil, nil, ctxerr.Wrap(ctx, &fleet.BadRequestError{
+			Message: fmt.Sprintf("Software installer with ID %d does not belong to software title ID %d on fleet ID %d", *chosenInstallerID, *softwareTitleID, *teamID),
+		})
+	}
+
 	softwareTitle, err := svc.SoftwareTitleByID(ctx, *softwareTitleID, teamID)
 	if err != nil {
 		if fleet.IsNotFound(err) {
 			return nil, nil, ctxerr.Wrap(ctx, &fleet.BadRequestError{
-				Message: fmt.Sprintf("Software title with ID %d does not belong to team ID %d", *softwareTitleID, *teamID),
+				Message: fmt.Sprintf("Software title with ID %d does not belong to fleet ID %d", *softwareTitleID, *teamID),
 			})
 		}
 		return nil, nil, ctxerr.Wrap(ctx, err, "software title by id")
 	}
-	if softwareTitle.AppStoreApp != nil {
-		if softwareTitle.AppStoreApp.Platform != fleet.MacOSPlatform {
+	if len(softwareTitle.AppStoreApps) > 0 {
+		if platform := softwareTitle.AppStoreApps[0].Platform; platform != fleet.MacOSPlatform && platform != fleet.WindowsPlatform {
 			return nil, nil, ctxerr.Wrap(ctx, &fleet.BadRequestError{
 				Message: fmt.Sprintf(
-					"Software title with ID %d on team ID %d is associated to an iOS or iPadOS VPP app, only software installers or macOS VPP apps are supported",
+					"Software title with ID %d on fleet ID %d is associated to an App Store app for %s, only software installers, macOS App Store apps, or Microsoft Store apps are supported",
 					*softwareTitleID,
 					*teamID,
+					platform,
 				),
 			})
 		}
 
-		return nil, &softwareTitle.AppStoreApp.VPPAppsTeamsID, nil
+		return nil, &softwareTitle.AppStoreApps[0].VPPAppsTeamsID, nil
 	}
-	if softwareTitle.SoftwarePackage == nil {
+	if len(softwareTitle.Packages) == 0 {
 		return nil, nil, ctxerr.Wrap(ctx, &fleet.BadRequestError{
-			Message: fmt.Sprintf("Software title with ID %d on team ID %d does not have an associated package", *softwareTitleID, *teamID),
+			Message: fmt.Sprintf("Software title with ID %d on fleet ID %d does not have an associated package", *softwareTitleID, *teamID),
 		})
 	}
 
-	// At this point we assume *softwareTitle.SoftwarePackage.TeamID == *teamID,
+	// At this point we assume *softwareTitle.Packages[0].TeamID == *teamID,
 	// because SoftwareTitleByID above receives the teamID.
-	return ptr.Uint(softwareTitle.SoftwarePackage.InstallerID), nil, nil
+	return new(softwareTitle.Packages[0].InstallerID), nil, nil
+}
+
+type policyLabelScope struct {
+	scope string
+	name  string
+}
+
+// policyLabelScopes returns the policy's labels with their scope, to compare label scopes regardless of order.
+func policyLabelScopes(p *fleet.Policy) map[policyLabelScope]struct{} {
+	scopes := make(map[policyLabelScope]struct{})
+	for scope, labels := range map[string][]fleet.LabelIdent{
+		"include_any": p.LabelsIncludeAny,
+		"include_all": p.LabelsIncludeAll,
+		"exclude_any": p.LabelsExcludeAny,
+		"exclude_all": p.LabelsExcludeAll,
+	} {
+		for _, label := range labels {
+			scopes[policyLabelScope{scope: scope, name: label.LabelName}] = struct{}{}
+		}
+	}
+	return scopes
 }

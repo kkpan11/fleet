@@ -1,7 +1,9 @@
 package fleetctl
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"github.com/fleetdm/fleet/v4/server/ptr"
 	"github.com/fleetdm/fleet/v4/server/service"
 	"github.com/stretchr/testify/require"
+	"github.com/urfave/cli/v2"
 )
 
 func TestRunScriptCommand(t *testing.T) {
@@ -29,6 +32,8 @@ func TestRunScriptCommand(t *testing.T) {
 			HTTPServerConfig: &http.Server{WriteTimeout: 90 * time.Second}, // nolint:gosec
 		},
 	)
+	adminUserByID := ds.UserByIDFunc
+	technician := &fleet.User{GlobalRole: new(fleet.RoleTechnician)}
 
 	ds.LoadHostSoftwareFunc = func(ctx context.Context, host *fleet.Host, includeCVEScores bool) error {
 		return nil
@@ -36,10 +41,10 @@ func TestRunScriptCommand(t *testing.T) {
 	ds.ListLabelsForHostFunc = func(ctx context.Context, hid uint) ([]*fleet.Label, error) {
 		return nil, nil
 	}
-	ds.ListPacksForHostFunc = func(ctx context.Context, hid uint) ([]*fleet.Pack, error) {
+	ds.ListPoliciesForHostFunc = func(ctx context.Context, host *fleet.Host) ([]*fleet.HostPolicy, error) {
 		return nil, nil
 	}
-	ds.ListPoliciesForHostFunc = func(ctx context.Context, host *fleet.Host) ([]*fleet.HostPolicy, error) {
+	ds.GetHostCustomHostVitalsFunc = func(ctx context.Context, hostID uint) ([]fleet.HostCustomHostVital, error) {
 		return nil, nil
 	}
 	ds.ListHostBatteriesFunc = func(ctx context.Context, hid uint) ([]*fleet.HostBattery, error) {
@@ -52,7 +57,7 @@ func TestRunScriptCommand(t *testing.T) {
 		return nil, nil
 	}
 	ds.AppConfigFunc = func(ctx context.Context) (*fleet.AppConfig, error) {
-		return &fleet.AppConfig{ServerSettings: fleet.ServerSettings{ScriptsDisabled: false}}, nil
+		return &fleet.AppConfig{}, nil
 	}
 	ds.GetScriptIDByNameFunc = func(ctx context.Context, name string, teamID *uint) (uint, error) {
 		return 1, nil
@@ -84,6 +89,7 @@ hello world
 
 	type testCase struct {
 		name                string
+		user                *fleet.User
 		scriptPath          func() string
 		scriptName          string
 		teamID              *uint
@@ -113,18 +119,27 @@ hello world
 		{
 			name:         "invalid hashbang",
 			scriptPath:   func() string { return writeTmpScriptContents(t, "#! /foo/bar", ".sh") },
-			expectErrMsg: `Interpreter not supported. Shell scripts must run in "#!/bin/sh", "#!/bin/bash", or "#!/bin/zsh."`,
+			expectErrMsg: `Interpreter not supported. Supported interpreters are "#!/bin/sh", "#!/bin/bash", "#!/bin/zsh", "#!/usr/bin/env python3", or an absolute path to "python" / "python3".`,
 		},
 		{
 			name:         "unsupported hashbang",
 			scriptPath:   func() string { return writeTmpScriptContents(t, "#!/bin/ksh", ".sh") },
-			expectErrMsg: `Interpreter not supported. Shell scripts must run in "#!/bin/sh", "#!/bin/bash", or "#!/bin/zsh."`,
+			expectErrMsg: `Interpreter not supported. Supported interpreters are "#!/bin/sh", "#!/bin/bash", "#!/bin/zsh", "#!/usr/bin/env python3", or an absolute path to "python" / "python3".`,
 		},
 		{
 			name:       "posix shell hashbang",
 			scriptPath: func() string { return writeTmpScriptContents(t, "#!/bin/sh", ".sh") },
 			scriptResult: &fleet.HostScriptResult{
 				ExitCode: ptr.Int64(0),
+				Output:   "hello world",
+			},
+			expectOutput: expectedOutputSuccess,
+		},
+		{
+			name:       "upper-case extension",
+			scriptPath: func() string { return writeTmpScriptContents(t, "#!/bin/sh", ".SH") },
+			scriptResult: &fleet.HostScriptResult{
+				ExitCode: new(int64(0)),
 				Output:   "hello world",
 			},
 			expectOutput: expectedOutputSuccess,
@@ -208,7 +223,7 @@ hello world
 			name:         "script-path and team disallowed",
 			scriptPath:   generateValidPath,
 			teamID:       ptr.Uint(1),
-			expectErrMsg: `Only one of '--script-path' or '--team' is allowed.`,
+			expectErrMsg: `Only one of '--script-path' or '--fleet' is allowed.`,
 		},
 		{
 			name:         "script empty",
@@ -279,6 +294,25 @@ Oh no!
 `,
 		},
 		{
+			name:       "output is printed unescaped",
+			scriptPath: generateValidPath,
+			scriptResult: &fleet.HostScriptResult{
+				ExitCode: new(int64(1)),
+				Output:   `a<b> && c+d "q" it's`,
+			},
+			expectOutput: `
+Exit code: 1 (Script failed.)
+
+Output:
+
+-------------------------------------------------------------------------------------
+
+a<b> && c+d "q" it's
+
+-------------------------------------------------------------------------------------
+`,
+		},
+		{
 			name:       "scripts disabled",
 			scriptPath: generateValidPath,
 			scriptResult: &fleet.HostScriptResult{
@@ -319,15 +353,46 @@ Fleet records the last 10,000 characters to prevent downtime.
 		//	scriptPath:   generateValidPath,
 		//	expectErrMsg: fleet.RunScriptHostTimeoutErrMsg,
 		// },
-		{name: "disabled scripts globally", scriptPath: generateValidPath, expectErrMsg: fleet.RunScriptScriptsDisabledGloballyErrMsg},
+		{
+			name:         "technician cannot run script from path",
+			user:         technician,
+			scriptPath:   generateValidPath,
+			expectErrMsg: fleet.RunScriptForbiddenErrMsg,
+		},
+		{
+			name:         "technician cannot run script from path async",
+			user:         technician,
+			scriptPath:   generateValidPath,
+			async:        true,
+			expectErrMsg: fleet.RunScriptForbiddenErrMsg,
+		},
+		{
+			name:       "technician can run saved script",
+			user:       technician,
+			scriptName: "foo",
+			scriptResult: &fleet.HostScriptResult{
+				ExitCode: new(int64(0)),
+				Output:   "hello world",
+			},
+			expectOutput: expectedOutputSuccess,
+		},
 	}
 
 	setupDS := func(t *testing.T, c testCase) {
-		ds.HostByIdentifierFunc = func(ctx context.Context, ident string) (*fleet.Host, error) {
-			if ident != "host1" || c.expectNotFound {
-				return nil, &notFoundError{}
+		ds.UserByIDFunc = adminUserByID
+		if c.user != nil {
+			ds.UserByIDFunc = func(ctx context.Context, id uint) (*fleet.User, error) {
+				return c.user, nil
 			}
-			return &fleet.Host{ID: 42, SeenTime: time.Now(), OrbitNodeKey: ptr.String("abc")}, nil
+		}
+		ds.HostIDByIdentifierFunc = func(ctx context.Context, ident string, _ fleet.HostIDByIdentifierOptions) (uint, error) {
+			if ident != "host1" || c.expectNotFound {
+				return 0, &notFoundError{}
+			}
+			return 42, nil
+		}
+		ds.GetHostIssuesLastUpdatedFunc = func(ctx context.Context, hostID uint) (time.Time, error) {
+			return time.Now(), nil
 		}
 		ds.HostFunc = func(ctx context.Context, hid uint) (*fleet.Host, error) {
 			if hid != 42 || c.expectNotFound {
@@ -339,7 +404,7 @@ Fleet records the last 10,000 characters to prevent downtime.
 			}
 			return &h, nil
 		}
-		ds.ListPendingHostScriptExecutionsFunc = func(ctx context.Context, hid uint, onlyShowInternal bool) ([]*fleet.HostScriptResult, error) {
+		ds.ListPendingHostScriptExecutionsFunc = func(ctx context.Context, hid uint) ([]*fleet.HostScriptResult, error) {
 			require.Equal(t, uint(42), hid)
 			if c.expectPending {
 				return []*fleet.HostScriptResult{{HostID: uint(42)}}, nil
@@ -357,6 +422,10 @@ Fleet records the last 10,000 characters to prevent downtime.
 		}
 		ds.NewHostScriptExecutionRequestFunc = func(ctx context.Context, req *fleet.HostScriptRequestPayload) (*fleet.HostScriptResult, error) {
 			require.Equal(t, uint(42), req.HostID)
+			// Otherwise a wrongly queued script makes fleetctl poll forever for a result.
+			if c.expectErrMsg != "" {
+				return nil, errors.New("unexpected script execution request")
+			}
 			return &fleet.HostScriptResult{
 				Hostname:       "host1",
 				HostID:         req.HostID,
@@ -364,14 +433,14 @@ Fleet records the last 10,000 characters to prevent downtime.
 				ExecutionID:    "123",
 			}, nil
 		}
-		if c.name == "disabled scripts globally" {
-			ds.AppConfigFunc = func(ctx context.Context) (*fleet.AppConfig, error) {
-				return &fleet.AppConfig{ServerSettings: fleet.ServerSettings{ScriptsDisabled: true}}, nil
-			}
-		} else {
-			ds.AppConfigFunc = func(ctx context.Context) (*fleet.AppConfig, error) {
-				return &fleet.AppConfig{ServerSettings: fleet.ServerSettings{ScriptsDisabled: false}}, nil
-			}
+		ds.IsHostDiskEncryptionKeyArchivedFunc = func(ctx context.Context, hostID uint) (bool, error) {
+			return false, nil
+		}
+		ds.ConditionalAccessBypassedAtFunc = func(ctx context.Context, hostID uint) (*time.Time, error) {
+			return nil, nil
+		}
+		ds.AppConfigFunc = func(ctx context.Context) (*fleet.AppConfig, error) {
+			return &fleet.AppConfig{}, nil
 		}
 		if c.savedScriptContents != nil {
 			ds.GetScriptContentsFunc = func(ctx context.Context, id uint) ([]byte, error) {
@@ -414,10 +483,10 @@ Fleet records the last 10,000 characters to prevent downtime.
 			}
 
 			if c.teamID != nil {
-				args = append(args, "--team", fmt.Sprintf("%d", *c.teamID))
+				args = append(args, "--fleet", fmt.Sprintf("%d", *c.teamID))
 			}
 
-			b, err := RunAppNoChecks(args)
+			b, err := runAppNoChecks(args)
 			if c.expectErrMsg != "" {
 				require.Error(t, err)
 				require.Contains(t, err.Error(), c.expectErrMsg)
@@ -434,6 +503,15 @@ Fleet records the last 10,000 characters to prevent downtime.
 			}
 		})
 	}
+}
+
+func TestRenderScriptResultDoesNotEscapeMessage(t *testing.T) {
+	var buf bytes.Buffer
+	c := cli.NewContext(&cli.App{Writer: &buf}, nil, nil)
+
+	err := renderScriptResult(c, &fleet.HostScriptResult{Message: fleet.RunScriptHostTimeoutErrMsg})
+	require.NoError(t, err)
+	require.Contains(t, buf.String(), "Error: "+fleet.RunScriptHostTimeoutErrMsg)
 }
 
 func writeTmpScriptContents(t *testing.T, scriptContents string, extension string) string {

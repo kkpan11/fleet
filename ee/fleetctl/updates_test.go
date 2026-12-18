@@ -20,10 +20,10 @@ import (
 	"github.com/fleetdm/fleet/v4/orbit/pkg/constant"
 	"github.com/fleetdm/fleet/v4/orbit/pkg/update"
 	"github.com/fleetdm/fleet/v4/orbit/pkg/update/filestore"
-	"github.com/fleetdm/fleet/v4/pkg/race"
 	"github.com/fleetdm/fleet/v4/pkg/secure"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/theupdateframework/go-tuf/verify"
 	"github.com/urfave/cli/v2"
 )
 
@@ -91,6 +91,56 @@ func TestUpdatesInit(t *testing.T) {
 
 	// Should fail with already initialized
 	require.Error(t, runUpdatesCommand("init", "--path", tmpDir))
+}
+
+func TestUpdatesAddKeepsTarGzExtension(t *testing.T) {
+	// Not t.Parallel() due to modifications to environment.
+	tmpDir := t.TempDir()
+	setPassphrases(t)
+	require.NoError(t, runUpdatesCommand("init", "--path", tmpDir))
+
+	// e.g. windows-sign-in.tar.gz, the Windows zero-touch sign-in screen components.
+	testPath, err := os.Executable()
+	require.NoError(t, err)
+	bundlePath := filepath.Join(t.TempDir(), "bundle.tar.gz")
+	compressSingleFile(t, testPath, bundlePath)
+	require.NoError(t, runUpdatesCommand("add", "--path", tmpDir, "--target", bundlePath, "--platform", "windows", "--name", "bundle",
+		"--version", "1.0.0"))
+	assertFileExists(t, filepath.Join(tmpDir, "repository", "targets", "bundle", "windows", "1.0.0", "bundle.tar.gz"))
+}
+
+func TestCopyTargetReplacesStagedFile(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// staged prepares the destination and returns its path.
+		staged func(t *testing.T, src string) string
+	}{
+		// A longer file left by an interrupted run.
+		{"longer staged file", func(t *testing.T, src string) string {
+			dst := filepath.Join(filepath.Dir(src), "staged", "dst")
+			require.NoError(t, os.MkdirAll(filepath.Dir(dst), 0o700))
+			require.NoError(t, os.WriteFile(dst, []byte("an older and longer target"), 0o600))
+			return dst
+		}},
+		// The target is already the staged file.
+		{"hard link to the source", func(t *testing.T, src string) string {
+			dst := filepath.Join(filepath.Dir(src), "staged", "dst")
+			require.NoError(t, os.MkdirAll(filepath.Dir(dst), 0o700))
+			require.NoError(t, os.Link(src, dst))
+			return dst
+		}},
+		{"same path", func(t *testing.T, src string) string { return src }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := filepath.Join(t.TempDir(), "src")
+			require.NoError(t, os.WriteFile(src, []byte("new target"), 0o600))
+			dst := tc.staged(t, src)
+			require.NoError(t, copyTarget(src, dst))
+			b, err := os.ReadFile(dst)
+			require.NoError(t, err)
+			require.Equal(t, "new target", string(b))
+		})
+	}
 }
 
 func TestUpdatesErrorInvalidPassphrase(t *testing.T) {
@@ -463,13 +513,10 @@ func TestRollback(t *testing.T) {
 // behavior depends on which of the roles has the expired signature).
 func TestIntegrationsUpdatesExpiredSignatures(t *testing.T) {
 	// Not t.Parallel() due to modifications to environment and global variables.
-	if race.Enabled {
-		// Because execution is slower and thus sleep time would need to be higher.
-		t.Skip("Skipping test when race is enabled")
-	}
-
 	setPassphrases(t)
-	const timeToExpire = 5 * time.Second
+	// Long enough that a slow test setup cannot expire the metadata early (expiration is
+	// checked with a fake clock below), but shorter than the default expiration durations.
+	const timeToExpire = 1 * time.Hour
 
 	for _, tc := range []struct {
 		name                      string
@@ -572,7 +619,11 @@ func TestIntegrationsUpdatesExpiredSignatures(t *testing.T) {
 			err = updater.UpdateMetadata()
 			require.NoError(t, err)
 
-			time.Sleep(timeToExpire + 1*time.Second)
+			// Move go-tuf's clock past the expiration instead of sleeping.
+			oldIsExpired := verify.IsExpired
+			t.Cleanup(func() { verify.IsExpired = oldIsExpired })
+			fakeNow := time.Now().Add(timeToExpire + 1*time.Minute)
+			verify.IsExpired = func(expires time.Time) bool { return !fakeNow.Before(expires) }
 
 			// Expect UpdateMetadata (client.Update) to fail when the signature has expired.
 			err = updater.UpdateMetadata()

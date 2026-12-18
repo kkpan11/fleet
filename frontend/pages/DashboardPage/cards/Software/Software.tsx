@@ -1,19 +1,19 @@
 import React, { useMemo } from "react";
-import { Tab, Tabs, TabList, TabPanel } from "react-tabs";
-import { Row } from "react-table";
-import PATHS from "router/paths";
 import { InjectedRouter } from "react-router";
+import { Row } from "react-table";
+import { Tab, Tabs, TabList, TabPanel } from "react-tabs";
 
-import { getPathWithQueryParams } from "utilities/url";
-import { ISoftwareResponse } from "interfaces/software";
-
+import DataError from "components/DataError";
+import EmptyState from "components/EmptyState";
+import Spinner from "components/Spinner";
+import TableContainer from "components/TableContainer";
 import { ITableQueryData } from "components/TableContainer/TableContainer";
 import TabNav from "components/TabNav";
 import TabText from "components/TabText";
-import TableContainer from "components/TableContainer";
-import DataError from "components/DataError";
-import Spinner from "components/Spinner";
 import EmptySoftwareTable from "pages/SoftwarePage/components/tables/EmptySoftwareTable";
+import PATHS from "router/paths";
+import { ISoftwareVersionsResponse } from "services/entities/software";
+import { getPathWithQueryParams } from "utilities/url";
 
 import generateTableHeaders from "./SoftwareTableConfig";
 
@@ -21,7 +21,7 @@ interface ISoftwareCardProps {
   errorSoftware: Error | null;
   isSoftwareFetching: boolean;
   isSoftwareEnabled?: boolean;
-  software?: ISoftwareResponse;
+  software?: ISoftwareVersionsResponse;
   teamId?: number;
   navTabIndex: number;
   onTabChange: (index: number, last: number, event: Event) => boolean | void;
@@ -40,7 +40,7 @@ interface IRowProps extends Row {
 
 const SOFTWARE_DEFAULT_SORT_DIRECTION = "desc";
 const SOFTWARE_DEFAULT_SORT_HEADER = "hosts_count";
-const SOFTWARE_DEFAULT_PAGE_SIZE = 8;
+const SOFTWARE_DEFAULT_PAGE_SIZE = 4;
 
 const baseClass = "home-software";
 
@@ -60,8 +60,8 @@ const Software = ({
 
   const handleRowSelect = (row: IRowProps) => {
     const path = getPathWithQueryParams(PATHS.MANAGE_HOSTS, {
-      software_id: row.original.id,
-      team_id: teamId,
+      software_version_id: row.original.id,
+      fleet_id: teamId,
     });
 
     router.push(path);
@@ -78,7 +78,7 @@ const Software = ({
         </div>
       )}
       <div style={opacity}>
-        <TabNav>
+        <TabNav secondary>
           <Tabs selectedIndex={navTabIndex} onSelect={onTabChange}>
             <TabList>
               <Tab>
@@ -104,6 +104,8 @@ const Software = ({
                   showMarkAllPages={false}
                   isAllPagesSelected={false}
                   disableCount
+                  numberedPagination
+                  totalCount={software?.count}
                   pageSize={SOFTWARE_DEFAULT_PAGE_SIZE}
                   onQueryChange={onQueryChange}
                   disableMultiRowSelect
@@ -124,11 +126,16 @@ const Software = ({
                   defaultSortDirection={SOFTWARE_DEFAULT_SORT_DIRECTION}
                   resultsTitle="software"
                   emptyComponent={() => (
-                    <EmptySoftwareTable vulnFilters={{ vulnerable: true }} />
+                    <EmptyState
+                      header="No vulnerable software detected"
+                      info="Vulnerability data will appear after the next scheduled check-in."
+                    />
                   )}
                   showMarkAllPages={false}
                   isAllPagesSelected={false}
                   disableCount
+                  numberedPagination
+                  totalCount={software?.count}
                   pageSize={SOFTWARE_DEFAULT_PAGE_SIZE}
                   onQueryChange={onQueryChange}
                   disableMultiRowSelect

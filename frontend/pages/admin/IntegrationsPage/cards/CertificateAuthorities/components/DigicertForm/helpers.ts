@@ -1,6 +1,7 @@
-import { ICertificatesIntegrationDigicert } from "interfaces/integration";
+import { isValidURL } from "components/forms/validators";
+import { ICertificateAuthorityPartial } from "interfaces/certificates";
 
-import valid_url from "components/forms/validators/valid_url";
+import { getCANameConflictError } from "../helpers";
 
 import { IDigicertFormData } from "./DigicertForm";
 
@@ -32,8 +33,8 @@ type IFormValidations = Record<
 >;
 
 export const generateFormValidations = (
-  digicertIntegrations: ICertificatesIntegrationDigicert[],
-  isEditing: boolean
+  certAuthorities: ICertificateAuthorityPartial[],
+  editingId?: number
 ) => {
   const FORM_VALIDATIONS: IFormValidations = {
     name: {
@@ -54,15 +55,15 @@ export const generateFormValidations = (
         },
         {
           name: "unique",
-          isValid: (formData: IDigicertFormData) => {
-            return (
-              isEditing ||
-              digicertIntegrations.find(
-                (cert) => cert.name === formData.name
-              ) === undefined
-            );
-          },
-          message: "Name is already used by another DigiCert CA.",
+          isValid: (formData: IDigicertFormData) =>
+            getCANameConflictError(
+              formData.name,
+              certAuthorities,
+              editingId
+            ) === undefined,
+          message: (formData: IDigicertFormData) =>
+            getCANameConflictError(formData.name, certAuthorities, editingId) ??
+            "",
         },
       ],
     },
@@ -77,9 +78,9 @@ export const generateFormValidations = (
         {
           name: "validUrl",
           isValid: (formData: IDigicertFormData) => {
-            return valid_url({ url: formData.url });
+            return isValidURL({ url: formData.url });
           },
-          message: "Must be a valid URL.",
+          message: "Enter a valid URL",
         },
       ],
     },

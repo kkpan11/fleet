@@ -4,13 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 
 	"github.com/fleetdm/fleet/v4/server/contexts/ctxerr"
 	"github.com/fleetdm/fleet/v4/server/fleet"
 	apple_mdm "github.com/fleetdm/fleet/v4/server/mdm/apple"
 	"github.com/fleetdm/fleet/v4/server/mdm/nanodep/godep"
-	kitlog "github.com/go-kit/log"
-	"github.com/go-kit/log/level"
 )
 
 // Name of the macos setup assistant job as registered in the worker. Note that
@@ -34,7 +33,7 @@ const (
 // MacosSetupAssistant is the job processor for the macos_setup_assistant job.
 type MacosSetupAssistant struct {
 	Datastore  fleet.Datastore
-	Log        kitlog.Logger
+	Log        *slog.Logger
 	DEPService *apple_mdm.DEPService
 	DEPClient  *godep.Client
 }
@@ -47,7 +46,7 @@ func (m *MacosSetupAssistant) Name() string {
 // macosSetupAssistantArgs is the payload for the macos setup assistant job.
 type macosSetupAssistantArgs struct {
 	Task   MacosSetupAssistantTask `json:"task"`
-	TeamID *uint                   `json:"team_id,omitempty"`
+	TeamID *uint                   `json:"team_id,omitempty"` //nolint:apiparamcheck
 	// Note that only DEP-enrolled hosts in Fleet MDM should be provided.
 	HostSerialNumbers []string `json:"host_serial_numbers,omitempty"`
 }
@@ -85,6 +84,24 @@ func (m *MacosSetupAssistant) Run(ctx context.Context, argsJSON json.RawMessage)
 	}
 }
 
+// assignProfile assigns the team's profile to the serials, except for Apple TVs, which get the team's tvOS profile.
+func (m *MacosSetupAssistant) assignProfile(ctx context.Context, team *fleet.Team, orgName, profUUID string, serials []string) error {
+	serialsByProfile, err := m.DEPService.GroupSerialsByProfile(ctx, team, orgName, profUUID, serials)
+	if err != nil {
+		return ctxerr.Wrap(ctx, err, "group serials by profile")
+	}
+	for profUUID, serials := range serialsByProfile {
+		resp, err := m.DEPClient.AssignProfile(ctx, orgName, profUUID, serials...)
+		if err != nil {
+			return ctxerr.Wrap(ctx, err, "assign profile")
+		}
+		if err := m.Datastore.UpdateHostDEPAssignProfileResponsesSameABM(ctx, resp); err != nil {
+			return ctxerr.Wrap(ctx, err, "update assign profile responses")
+		}
+	}
+	return nil
+}
+
 func (m *MacosSetupAssistant) runProfileChanged(ctx context.Context, args macosSetupAssistantArgs) error {
 	team, err := m.getTeamNoTeam(ctx, args.TeamID)
 	if err != nil {
@@ -110,10 +127,10 @@ func (m *MacosSetupAssistant) runProfileChanged(ctx context.Context, args macosS
 		if len(skipSerials) > 0 {
 			// NOTE: the `dep_cooldown` job of the `integrations`` cron picks up the assignments
 			// after the cooldown period is over
-			level.Info(m.Log).Log("msg", "run profile changed: skipping assign profile for devices on cooldown", "serials", fmt.Sprintf("%s", skipSerials))
+			m.Log.InfoContext(ctx, "run profile changed: skipping assign profile for devices on cooldown", "serials", fmt.Sprintf("%s", skipSerials))
 		}
 		if len(assignSerials) == 0 {
-			level.Info(m.Log).Log("msg", "run profile changed: no devices to assign profile")
+			m.Log.InfoContext(ctx, "run profile changed: no devices to assign profile")
 			return nil
 		}
 
@@ -129,11 +146,7 @@ func (m *MacosSetupAssistant) runProfileChanged(ctx context.Context, args macosS
 				continue
 			}
 
-			resp, err := m.DEPClient.AssignProfile(ctx, orgName, profUUID, serials...)
-			if err != nil {
-				return ctxerr.Wrap(ctx, err, "assign profile")
-			}
-			if err := m.Datastore.UpdateHostDEPAssignProfileResponsesSameABM(ctx, resp); err != nil {
+			if err := m.assignProfile(ctx, team, orgName, profUUID, serials); err != nil {
 				return ctxerr.Wrap(ctx, err, "worker: run profile changed")
 			}
 		}
@@ -183,10 +196,10 @@ func (m *MacosSetupAssistant) runProfileDeleted(ctx context.Context, args macosS
 		if len(skipSerials) > 0 {
 			// NOTE: the `dep_cooldown` job of the `integrations`` cron picks up the assignments
 			// after the cooldown period is over
-			level.Info(m.Log).Log("msg", "run profile deleted: skipping assign profile for devices on cooldown", "serials", fmt.Sprintf("%s", skipSerials))
+			m.Log.InfoContext(ctx, "run profile deleted: skipping assign profile for devices on cooldown", "serials", fmt.Sprintf("%s", skipSerials))
 		}
 		if len(assignSerials) == 0 {
-			level.Info(m.Log).Log("msg", "run profile deleted: no devices to assign profile")
+			m.Log.InfoContext(ctx, "run profile deleted: no devices to assign profile")
 			return nil
 		}
 
@@ -200,11 +213,7 @@ func (m *MacosSetupAssistant) runProfileDeleted(ctx context.Context, args macosS
 				return ctxerr.Errorf(ctx, "default setup assistant profile uuid is empty for ABM organization %q", orgName)
 			}
 
-			resp, err := m.DEPClient.AssignProfile(ctx, orgName, profUUID, serials...)
-			if err != nil {
-				return ctxerr.Wrap(ctx, err, "assign profile")
-			}
-			if err := m.Datastore.UpdateHostDEPAssignProfileResponsesSameABM(ctx, resp); err != nil {
+			if err := m.assignProfile(ctx, team, orgName, profUUID, serials); err != nil {
 				return ctxerr.Wrap(ctx, err, "worker: run profile deleted")
 			}
 		}
@@ -242,11 +251,11 @@ func (m *MacosSetupAssistant) runHostsTransferred(ctx context.Context, args maco
 	} else if len(cooldownSerials) > 0 {
 		// NOTE: the `dep_cooldown` job of the `integrations` cron picks up the assignments
 		// after the cooldown period is over
-		level.Info(m.Log).Log("msg", "run hosts transferred: skipping assign profile for devices on cooldown", "serials", fmt.Sprintf("%s", cooldownSerials))
+		m.Log.InfoContext(ctx, "run hosts transferred: skipping assign profile for devices on cooldown", "serials", fmt.Sprintf("%s", cooldownSerials))
 	}
 
 	if len(assignSerials) == 0 {
-		level.Info(m.Log).Log("msg", "run hosts transferred: no devices to assign profile")
+		m.Log.InfoContext(ctx, "run hosts transferred: no devices to assign profile")
 		return nil
 	}
 
@@ -268,11 +277,7 @@ func (m *MacosSetupAssistant) runHostsTransferred(ctx context.Context, args maco
 			}
 		}
 
-		resp, err := m.DEPClient.AssignProfile(ctx, orgName, profUUID, serials...)
-		if err != nil {
-			return ctxerr.Wrap(ctx, err, "assign profile")
-		}
-		if err := m.Datastore.UpdateHostDEPAssignProfileResponsesSameABM(ctx, resp); err != nil {
+		if err := m.assignProfile(ctx, team, orgName, profUUID, serials); err != nil {
 			return ctxerr.Wrap(ctx, err, "worker: run hosts transferred")
 		}
 	}
@@ -348,7 +353,7 @@ func (m *MacosSetupAssistant) runUpdateProfile(ctx context.Context, args macosSe
 func (m *MacosSetupAssistant) getTeamNoTeam(ctx context.Context, tmID *uint) (*fleet.Team, error) {
 	var team *fleet.Team
 	if tmID != nil {
-		tm, err := m.Datastore.Team(ctx, *tmID)
+		tm, err := m.Datastore.TeamWithExtras(ctx, *tmID) // TODO see if we can convert this workflow to TeamLite
 		if err != nil {
 			return nil, err
 		}
@@ -362,20 +367,20 @@ func (m *MacosSetupAssistant) getTeamNoTeam(ctx context.Context, tmID *uint) (*f
 func QueueMacosSetupAssistantJob(
 	ctx context.Context,
 	ds fleet.Datastore,
-	logger kitlog.Logger,
+	logger *slog.Logger,
 	task MacosSetupAssistantTask,
 	teamID *uint,
 	serialNumbers ...string,
 ) (uint, error) {
-	attrs := []interface{}{
+	attrs := []any{
 		"enabled", "true",
 		macosSetupAssistantJobName, task,
 		"hosts_count", len(serialNumbers),
 	}
 	if teamID != nil {
-		attrs = append(attrs, "team_id", *teamID)
+		attrs = append(attrs, "fleet_id", *teamID)
 	}
-	level.Info(logger).Log(attrs...)
+	logger.InfoContext(ctx, "queueing macOS setup assistant job", attrs...)
 
 	args := &macosSetupAssistantArgs{
 		Task:              task,
@@ -386,27 +391,37 @@ func QueueMacosSetupAssistantJob(
 	if err != nil {
 		return 0, ctxerr.Wrap(ctx, err, "queueing job")
 	}
-	level.Debug(logger).Log("job_id", job.ID)
+	logger.DebugContext(ctx, "queued macOS setup assistant job", "job_id", job.ID)
 	return job.ID, nil
 }
 
-func ProcessDEPCooldowns(ctx context.Context, ds fleet.Datastore, logger kitlog.Logger) error {
+// NewMacosSetupAssistantJob builds a macos_setup_assistant job without queuing
+// it, for callers that must queue it in the same transaction as their change.
+func NewMacosSetupAssistantJob(task MacosSetupAssistantTask, teamID *uint, serialNumbers ...string) (*fleet.Job, error) {
+	return newJob(macosSetupAssistantJobName, &macosSetupAssistantArgs{
+		Task:              task,
+		TeamID:            teamID,
+		HostSerialNumbers: serialNumbers,
+	}, 0)
+}
+
+func ProcessDEPCooldowns(ctx context.Context, ds fleet.Datastore, logger *slog.Logger) error {
 	serialsByTeamID, err := ds.GetDEPAssignProfileExpiredCooldowns(ctx)
 	if err != nil {
 		return ctxerr.Wrap(ctx, err, "getting cooldowns")
 	}
 	if len(serialsByTeamID) == 0 {
-		level.Info(logger).Log("msg", "no cooldowns to process")
+		logger.InfoContext(ctx, "no cooldowns to process")
 		return nil
 	}
 
 	// queue job for each team so that macOS setup assistant worker can pick it up and process it
 	for teamID, serials := range serialsByTeamID {
 		if len(serials) == 0 {
-			logger.Log("msg", "no cooldowns", "team_id", teamID)
+			logger.InfoContext(ctx, "no cooldowns", "fleet_id", teamID)
 			continue
 		}
-		level.Info(logger).Log("msg", "processing cooldowns", "team_id", teamID, "serials", serials)
+		logger.InfoContext(ctx, "processing cooldowns", "fleet_id", teamID, "serials", serials)
 
 		var tid *uint
 		if teamID != 0 {

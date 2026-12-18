@@ -1,21 +1,16 @@
 .action-buttons {
   display: flex;
-
-  button {
-    margin-left: $pad-medium;
-  }
+  gap: $gap-action-elements;
 
   &__secondary-buttons {
     display: none;
     @media (min-width: $break-md) {
       display: flex;
+      gap: $gap-action-elements;
     }
   }
 
   &__secondary-dropdown {
-    .icon {
-      padding-left: 6px;
-    }
     .dropdown-button {
       margin-left: $pad-large;
     }
@@ -30,7 +25,7 @@
 
         &:hover,
         &:focus {
-          background-color: $ui-vibrant-blue-10;
+          background-color: $ui-fleet-black-10;
           color: $core-fleet-black;
         }
       }

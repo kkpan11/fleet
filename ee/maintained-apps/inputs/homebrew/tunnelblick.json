@@ -1,0 +1,9 @@
+{
+  "name": "Tunnelblick",
+  "unique_identifier": "net.tunnelblick.tunnelblick",
+  "token": "tunnelblick",
+  "installer_format": "dmg",
+  "slug": "tunnelblick/darwin",
+  "default_categories": ["Productivity"],
+  "install_script_path": "ee/maintained-apps/inputs/homebrew/scripts/tunnelblick_install.sh"
+}

@@ -3,8 +3,10 @@ package update
 import (
 	"math/rand"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,6 +53,17 @@ func TestNewRunner(t *testing.T) {
 	didUpdate, err := r.UpdateAction()
 	require.NoError(t, err)
 	require.True(t, didUpdate)
+
+	// Until fleetd restarts, another check reports the update again without installing it twice.
+	didUpdate, err = r.UpdateAction()
+	require.NoError(t, err)
+	require.True(t, didUpdate)
+
+	// A target whose local hash is stored again after its install, as swiftDialog and extensions do, needs no restart.
+	require.NoError(t, r.StoreLocalHash(constant.OsqueryTUFTargetName))
+	didUpdate, err = r.UpdateAction()
+	require.NoError(t, err)
+	require.False(t, didUpdate)
 
 	// ExecutableLocalPath should now succeed.
 	execPath, err = u.ExecutableLocalPath(constant.OsqueryTUFTargetName)
@@ -234,4 +247,141 @@ func TestGetAndCompareVersion(t *testing.T) {
 			},
 		)
 	}
+}
+
+func TestCompareOrbitSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Skipping test on Windows, symlink creation requires elevated privileges")
+	}
+	t.Parallel()
+
+	dir := t.TempDir()
+	stablePath := filepath.Join(dir, "stable", "orbit")
+	oldPath := filepath.Join(dir, "1.52.1", "orbit")
+	for _, p := range []string{stablePath, oldPath} {
+		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		require.NoError(t, os.WriteFile(p, []byte("bin"), 0o644))
+	}
+
+	// Symlink doesn't exist.
+	linkPath := filepath.Join(dir, "orbit")
+	status, err := compareOrbitSymlink(linkPath, stablePath)
+	require.NoError(t, err)
+	require.Equal(t, orbitSymlinkMissing, status)
+
+	// Symlink points to the expected binary.
+	require.NoError(t, os.Symlink(stablePath, linkPath))
+	status, err = compareOrbitSymlink(linkPath, stablePath)
+	require.NoError(t, err)
+	require.Equal(t, orbitSymlinkOK, status)
+
+	// Symlink points to a different binary (e.g. channel changed).
+	status, err = compareOrbitSymlink(linkPath, oldPath)
+	require.NoError(t, err)
+	require.Equal(t, orbitSymlinkWrongTarget, status)
+
+	// Regular file instead of a symlink.
+	require.NoError(t, os.Remove(linkPath))
+	require.NoError(t, os.WriteFile(linkPath, []byte("bin"), 0o644))
+	_, err = compareOrbitSymlink(linkPath, stablePath)
+	// On Windows this would be orbitSymlinkNotSymlink, on Unix Readlink returns EINVAL.
+	require.Error(t, err)
+}
+
+func TestTargetNeedsUpdate(t *testing.T) {
+	t.Parallel()
+	for _, goos := range []string{"windows", "darwin", "linux"} {
+		isWindows := goos == "windows"
+		testCases := []struct {
+			name                string
+			localBinaryOutdated bool
+			symlinkStatus       orbitSymlinkState
+			expected            bool
+		}{
+			{"binary outdated, symlink ok", true, orbitSymlinkOK, true},
+			{"binary outdated, symlink missing", true, orbitSymlinkMissing, true},
+			{"binary outdated, not a symlink", true, orbitSymlinkNotSymlink, true},
+			{"binary outdated, wrong target", true, orbitSymlinkWrongTarget, true},
+			{"binary current, symlink ok", false, orbitSymlinkOK, false},
+			// Channel switched back to an already-downloaded version: must relink on all platforms.
+			{"binary current, wrong target", false, orbitSymlinkWrongTarget, true},
+			// Fresh MSI install on Windows: don't relink/restart if the binary is current.
+			{"binary current, not a symlink", false, orbitSymlinkNotSymlink, !isWindows},
+			{"binary current, symlink missing", false, orbitSymlinkMissing, !isWindows},
+		}
+		for _, tc := range testCases {
+			t.Run(goos+"/"+tc.name, func(t *testing.T) {
+				assert.Equal(t, tc.expected, targetNeedsUpdate(tc.localBinaryOutdated, tc.symlinkStatus, goos))
+			})
+		}
+	}
+}
+
+func TestExecuteUpdateDuringHold(t *testing.T) {
+	nettest.Run(t)
+
+	updateOpts := DefaultOptions
+	updateOpts.RootDirectory = t.TempDir()
+	u, err := NewUpdater(updateOpts)
+	require.NoError(t, err)
+	require.NoError(t, u.UpdateMetadata())
+	r, err := NewRunner(u, RunnerOptions{CheckInterval: 10 * time.Millisecond, Targets: []string{constant.OsqueryTUFTargetName}})
+	require.NoError(t, err)
+
+	// The hold starts while the first check downloads osqueryd.
+	var holdChecks atomic.Int32
+	var released atomic.Bool
+	r.SetHold(func() bool { return holdChecks.Add(1) > 1 && !released.Load() })
+	done := make(chan error, 1)
+	go func() { done <- r.Execute() }()
+	require.Eventually(t, r.restartIsPending, 5*time.Minute, 10*time.Millisecond)
+	select {
+	case <-done:
+		require.Fail(t, "exited for an update while updates are held")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	released.Store(true)
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "didn't exit for the installed update after the hold")
+	}
+}
+
+func TestExecuteSkipsHeldUpdates(t *testing.T) {
+	var holdChecks atomic.Int32
+	// Without an updater, a check that isn't skipped panics.
+	r := &Runner{opt: RunnerOptions{CheckInterval: time.Millisecond}, cancel: make(chan struct{}, 1)}
+	r.SetHold(func() bool {
+		holdChecks.Add(1)
+		return true
+	})
+	done := make(chan error, 1)
+	go func() { done <- r.Execute() }()
+	require.Eventually(t, func() bool { return holdChecks.Load() >= 3 }, 5*time.Second, time.Millisecond)
+	r.Interrupt(nil)
+	require.NoError(t, <-done)
+
+	t.Run("exits after the hold for an update installed during it", func(t *testing.T) {
+		var held atomic.Bool
+		held.Store(true)
+		r := &Runner{opt: RunnerOptions{CheckInterval: time.Millisecond}, cancel: make(chan struct{}, 1), restartPending: true}
+		r.SetHold(held.Load)
+		done := make(chan error, 1)
+		go func() { done <- r.Execute() }()
+		select {
+		case <-done:
+			require.Fail(t, "exited while updates are held")
+		case <-time.After(50 * time.Millisecond):
+		}
+		held.Store(false)
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "didn't exit for the installed update")
+		}
+	})
 }

@@ -38,6 +38,10 @@ module.exports = {
       throw {badConfig: 'builtStaticContent.policies'};
     } else if (!_.isArray(sails.config.builtStaticContent.appLibrary)) {
       throw {badConfig: 'builtStaticContent.appLibrary'};
+    } else if (!_.isArray(sails.config.builtStaticContent.integrations) || !_.isArray(sails.config.builtStaticContent.integrationCategories)) {
+      throw {badConfig: 'builtStaticContent.integrations'};
+    } else if (!_.isObject(sails.config.builtStaticContent.hardware)) {
+      throw {badConfig: 'builtStaticContent.hardware'};
     }
 
     // Start with sitemap.xml preamble + the root relative URLs of other webpages that aren't being generated from markdown
@@ -49,9 +53,11 @@ module.exports = {
     let HAND_CODED_HTML_PAGES = [
       '/',//« home page
       '/pricing',
+      '/compare',
       '/contact',
       '/support',
       '/integrations',
+      '/hardware',
       '/logos',// « brand usage guidelines
       '/articles',// « overview page (individual article pages are dynamic)
       '/releases',// « article category page
@@ -62,20 +68,57 @@ module.exports = {
       '/announcements',// « article category page
       '/deploy',// « article category page
       '/podcasts',// « article category page
+      '/whitepapers',// « article category page
+      '/webinars',// « article category page
+      '/newsletters',// « article category page
+      '/industry-news',// « article category page
       // Product category pages:
       '/orchestration',
       '/device-management',
       '/software-management',
-      '/meetups',
+      '/infrastructure-as-code',
+      '/endpoint-governance',
+      '/ai',
+      '/deployment',
+      '/arch-linux-management',
+      '/omarchy',
+      '/capex-savings',
+      '/security-and-control',
+      '/linux',
+      '/europe',
+      '/pharma',
+      '/aviation',
+      '/windows',
+      '/apple',
+      '/cybersecurity',
       // Other stuff:
       // > Note: /handbook overview page is already included amongst the markdown pages
       // > Note: Same for /docs
       '/transparency',// « default transparency link, pointed at by Fleet Desktop
-      '/queries',// « overview page (all subpages are dynamic)
+      '/reports',// « overview page (all subpages are dynamic)
       '/policies',// « overview page (all subpages are dynamic)
       '/tables',// « overview page (all subpages are dynamic)
-      '/app-library',// « overview page (all subpages are dynamic)
+      '/software-catalog',// « overview page (all subpages are dynamic)
       '/reports/state-of-device-management',// « 2021 research
+      '/mdm-commands',// « overview page (all subpages are dynamic)
+      '/scripts',// « overview page (all subpages are dynamic)
+      '/os-settings',
+      '/fast-track',
+      '/customers',
+      '/workshops',
+      '/download',
+
+
+      // Landing pages:
+      '/lp/patch-faster',
+      '/lp/replace-jamf',
+      '/lp/autonomous-endpoint-management',
+      '/lp/apple-mdm',
+      '/lp/on-premise',
+      '/lp/open-source',
+      '/lp/open-by-design',
+      '/lp/windows-mdm',
+      '/lp/android-mdm',
       // FUTURE: Do something smarter to get hand-coded HTML pages from routes.js, like how rebuild-cloud-sdk works, to avoid this manual duplication.
       // See also https://github.com/sailshq/sailsjs.com/blob/b53c6e6a90c9afdf89e5cae00b9c9dd3f391b0e7/api/helpers/get-pages-for-sitemap.js#L27
     ];
@@ -90,7 +133,7 @@ module.exports = {
     let queries = _.where(sails.config.builtStaticContent.queries, {kind: 'query'});
     let policies = _.where(sails.config.builtStaticContent.policies, {kind: 'policy'});
     for (let query of queries) {
-      sitemapXml +=`<url><loc>${_.escape(sails.config.custom.baseUrl+`/queries/${query.slug}`)}</loc></url>`;// note we omit lastmod for some sitemap entries. This is ok, to mix w/ other entries that do have lastmod. Why? See https://docs.google.com/document/d/1SbpSlyZVXWXVA_xRTaYbgs3750jn252oXyMFLEQxMeU/edit
+      sitemapXml +=`<url><loc>${_.escape(sails.config.custom.baseUrl+`/reports/${query.slug}`)}</loc></url>`;// note we omit lastmod for some sitemap entries. This is ok, to mix w/ other entries that do have lastmod. Why? See https://docs.google.com/document/d/1SbpSlyZVXWXVA_xRTaYbgs3750jn252oXyMFLEQxMeU/edit
     }//∞
     for (let query of vitals) {
       sitemapXml +=`<url><loc>${_.escape(sails.config.custom.baseUrl+`/vitals/${query.slug}`)}</loc></url>`;// note we omit lastmod for some sitemap entries. This is ok, to mix w/ other entries that do have lastmod. Why? See https://docs.google.com/document/d/1SbpSlyZVXWXVA_xRTaYbgs3750jn252oXyMFLEQxMeU/edit
@@ -109,7 +152,29 @@ module.exports = {
     //  ║ ║ ║ ╠═╣║╣ ╠╦╝   ║║╚╦╝║║║╠═╣║║║║║    ╠═╝╠═╣║ ╦║╣ ╚═╗
     //  ╚═╝ ╩ ╩ ╩╚═╝╩╚═  ═╩╝ ╩ ╝╚╝╩ ╩╩ ╩╩╚═╝  ╩  ╩ ╩╚═╝╚═╝╚═╝
     for (let appPage of sails.config.builtStaticContent.appLibrary) {
-      sitemapXml +=`<url><loc>${_.escape(sails.config.custom.baseUrl+`/app-library/${appPage.identifier}`)}</loc></url>`;// note we omit lastmod for some sitemap entries. This is ok, to mix w/ other entries that do have lastmod. Why? See https://docs.google.com/document/d/1SbpSlyZVXWXVA_xRTaYbgs3750jn252oXyMFLEQxMeU/edit
+      sitemapXml +=`<url><loc>${_.escape(sails.config.custom.baseUrl+`/software-catalog/${appPage.identifier}`)}</loc></url>`;// note we omit lastmod for some sitemap entries. This is ok, to mix w/ other entries that do have lastmod. Why? See https://docs.google.com/document/d/1SbpSlyZVXWXVA_xRTaYbgs3750jn252oXyMFLEQxMeU/edit
+    }//∞
+    for (let category of sails.config.builtStaticContent.integrationCategories) {
+      sitemapXml +=`<url><loc>${_.escape(sails.config.custom.baseUrl+category.url)}</loc></url>`;
+    }
+    sitemapXml +=`<url><loc>${_.escape(sails.config.custom.baseUrl+'/integrate/build-anything')}</loc></url>`;
+    for (let integration of sails.config.builtStaticContent.integrations) {
+      sitemapXml +=`<url><loc>${_.escape(sails.config.custom.baseUrl+integration.url)}</loc></url>`;
+    }
+    for (let script of sails.config.builtStaticContent.scripts) {
+      sitemapXml +=`<url><loc>${_.escape(sails.config.custom.baseUrl+`/scripts/${script.slug}`)}</loc></url>`;// note we omit lastmod for some sitemap entries. This is ok, to mix w/ other entries that do have lastmod. Why? See https://docs.google.com/document/d/1SbpSlyZVXWXVA_xRTaYbgs3750jn252oXyMFLEQxMeU/edit
+    }//∞
+    for (let command of sails.config.builtStaticContent.mdmCommands) {
+      sitemapXml +=`<url><loc>${_.escape(sails.config.custom.baseUrl+`/mdm-commands/${command.slug}`)}</loc></url>`;// note we omit lastmod for some sitemap entries. This is ok, to mix w/ other entries that do have lastmod. Why? See https://docs.google.com/document/d/1SbpSlyZVXWXVA_xRTaYbgs3750jn252oXyMFLEQxMeU/edit
+    }//∞
+    for (let formFactor of _.where(sails.config.builtStaticContent.hardware.formFactors, {hasPage: true})) {
+      sitemapXml +=`<url><loc>${_.escape(sails.config.custom.baseUrl+formFactor.url)}</loc></url>`;
+    }//∞
+    for (let maker of _.where(sails.config.builtStaticContent.hardware.makers, {hasPage: true})) {
+      sitemapXml +=`<url><loc>${_.escape(sails.config.custom.baseUrl+maker.url)}</loc></url>`;
+    }//∞
+    for (let productLine of _.values(sails.config.builtStaticContent.hardware.productLines)) {
+      sitemapXml +=`<url><loc>${_.escape(sails.config.custom.baseUrl+`/hardware/${productLine.key}`)}</loc></url>`;
     }//∞
     // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
     sitemapXml += '</urlset>';

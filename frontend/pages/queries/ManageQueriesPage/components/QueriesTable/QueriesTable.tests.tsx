@@ -1,21 +1,21 @@
+import { screen, waitFor } from "@testing-library/react";
 import React from "react";
 
-import { screen, waitFor } from "@testing-library/react";
-
-import { createCustomRenderer } from "test/test-utils";
-import createMockUser from "__mocks__/userMock";
 import createMockQuery from "__mocks__/queryMock";
-
+import createMockUser from "__mocks__/userMock";
 import { ISchedulableQuery } from "interfaces/schedulable_query";
-import QueriesTable, { IQueriesTableProps } from "./QueriesTable";
+import { createCustomRenderer } from "test/test-utils";
+
 import { enhanceQuery } from "../../ManageQueriesPage";
+
+import QueriesTable, { IQueriesTableProps } from "./QueriesTable";
 
 const testRawGlobalQueries: ISchedulableQuery[] = [
   {
     created_at: "2024-03-22T19:01:20Z",
     updated_at: "2024-03-22T19:01:20Z",
     id: 1,
-    team_id: null,
+    fleet_id: null,
     interval: 0,
     platform: "linux",
     min_osquery_version: "",
@@ -30,7 +30,6 @@ const testRawGlobalQueries: ISchedulableQuery[] = [
     author_id: 1,
     author_name: "Tess Tuser",
     author_email: "tess@fake.com",
-    packs: [],
     stats: {
       system_time_p50: null,
       system_time_p95: null,
@@ -44,7 +43,7 @@ const testRawGlobalQueries: ISchedulableQuery[] = [
     created_at: "2024-03-22T19:01:20Z",
     updated_at: "2024-03-22T19:01:20Z",
     id: 2,
-    team_id: null,
+    fleet_id: null,
     interval: 0,
     platform: "linux",
     min_osquery_version: "",
@@ -59,7 +58,6 @@ const testRawGlobalQueries: ISchedulableQuery[] = [
     author_id: 1,
     author_name: "Tess Tuser",
     author_email: "tess@fake.com",
-    packs: [],
     stats: {
       system_time_p50: null,
       system_time_p95: null,
@@ -76,7 +74,7 @@ const testRawTeamQueries: ISchedulableQuery[] = [
     created_at: "2024-04-25T04:16:09Z",
     updated_at: "2024-04-25T04:16:09Z",
     id: 3,
-    team_id: 1,
+    fleet_id: 1,
     interval: 3600,
     platform: "",
     min_osquery_version: "",
@@ -90,7 +88,6 @@ const testRawTeamQueries: ISchedulableQuery[] = [
     author_id: 1,
     author_name: "Tess Tuser",
     author_email: "tess@fake.com",
-    packs: [],
     stats: {
       system_time_p50: null,
       system_time_p95: null,
@@ -104,7 +101,7 @@ const testRawTeamQueries: ISchedulableQuery[] = [
     created_at: "2024-04-25T04:16:09Z",
     updated_at: "2024-04-25T04:16:09Z",
     id: 4,
-    team_id: 1,
+    fleet_id: 1,
     interval: 3600,
     platform: "",
     min_osquery_version: "",
@@ -118,7 +115,6 @@ const testRawTeamQueries: ISchedulableQuery[] = [
     author_id: 1,
     author_name: "Tess Tuser",
     author_email: "tess@fake.com",
-    packs: [],
     stats: {
       system_time_p50: null,
       system_time_p95: null,
@@ -143,7 +139,7 @@ const renderAsPremiumGlobalAdmin = createCustomRenderer({
   },
 });
 describe("QueriesTable", () => {
-  it("Renders the page-wide empty state when no queries are present (free tier)", () => {
+  it("Renders the page-wide empty state when no reports are present (free tier)", () => {
     const render = createCustomRenderer({
       context: {
         app: {
@@ -161,24 +157,19 @@ describe("QueriesTable", () => {
         curTeamScopeQueriesPresent: true,
         isLoading: false,
         onDeleteQueryClick: jest.fn(),
-        isOnlyObserver: false,
-        isObserverPlus: false,
-        isAnyTeamObserverPlus: false,
         currentTeamId: undefined,
       },
     ];
 
     testData.forEach((tableProps) => {
       render(<QueriesTable {...tableProps} />);
-      expect(
-        screen.getByText("You don't have any queries")
-      ).toBeInTheDocument();
+      expect(screen.getByText("No reports yet")).toBeInTheDocument();
       expect(screen.queryByText("Interval")).toBeNull();
-      expect(screen.queryByPlaceholderText("Search by name")).toBeNull();
+      expect(screen.getByPlaceholderText("Search by name")).toBeDisabled();
     });
   });
 
-  it("Renders the page-wide empty state when no queries are present (all teams)", () => {
+  it("Renders the page-wide empty state when no reports are present (all teams)", () => {
     const testData: IQueriesTableProps[] = [
       {
         queries: [],
@@ -187,9 +178,6 @@ describe("QueriesTable", () => {
         curTeamScopeQueriesPresent: true,
         isLoading: false,
         onDeleteQueryClick: jest.fn(),
-        isOnlyObserver: false,
-        isObserverPlus: false,
-        isAnyTeamObserverPlus: false,
         currentTeamId: undefined,
         isPremiumTier: true,
       },
@@ -198,14 +186,14 @@ describe("QueriesTable", () => {
     testData.forEach((tableProps) => {
       renderAsPremiumGlobalAdmin(<QueriesTable {...tableProps} />);
       expect(
-        screen.getByText("You don't have any queries that apply to all teams")
+        screen.getByText("No reports apply to all fleets")
       ).toBeInTheDocument();
       expect(screen.queryByText("Interval")).toBeNull();
-      expect(screen.queryByPlaceholderText("Search by name")).toBeNull();
+      expect(screen.getByPlaceholderText("Search by name")).toBeDisabled();
     });
   });
 
-  it("Renders the page-wide empty state when no queries are present (specific team)", () => {
+  it("Renders the page-wide empty state when no reports are present (specific team)", () => {
     const testData: IQueriesTableProps[] = [
       {
         queries: [],
@@ -214,9 +202,6 @@ describe("QueriesTable", () => {
         curTeamScopeQueriesPresent: true,
         isLoading: false,
         onDeleteQueryClick: jest.fn(),
-        isOnlyObserver: false,
-        isObserverPlus: false,
-        isAnyTeamObserverPlus: false,
         isPremiumTier: true,
         currentTeamId: 1,
       },
@@ -224,12 +209,72 @@ describe("QueriesTable", () => {
 
     testData.forEach((tableProps) => {
       renderAsPremiumGlobalAdmin(<QueriesTable {...tableProps} />);
-      expect(
-        screen.getByText("You don't have any queries that apply to this team")
-      ).toBeInTheDocument();
+      expect(screen.getByText("No reports for this fleet")).toBeInTheDocument();
       expect(screen.queryByText("Interval")).toBeNull();
-      expect(screen.queryByPlaceholderText("Search by name")).toBeNull();
+      expect(screen.getByPlaceholderText("Search by name")).toBeDisabled();
     });
+  });
+
+  it("Renders generic empty state header in Primo mode (all fleets)", () => {
+    const render = createCustomRenderer({
+      context: {
+        app: {
+          isPremiumTier: true,
+          isGlobalAdmin: true,
+          currentUser: createMockUser(),
+          config: { partnerships: { enable_primo: true } },
+        },
+      },
+    });
+
+    render(
+      <QueriesTable
+        queries={[]}
+        totalQueriesCount={0}
+        hasNextResults={false}
+        curTeamScopeQueriesPresent
+        isLoading={false}
+        onDeleteQueryClick={jest.fn()}
+        currentTeamId={undefined}
+        isPremiumTier
+      />
+    );
+
+    expect(screen.getByText("No reports yet")).toBeInTheDocument();
+    expect(
+      screen.queryByText("No reports apply to all fleets")
+    ).not.toBeInTheDocument();
+  });
+
+  it("Renders generic empty state header in Primo mode (specific team)", () => {
+    const render = createCustomRenderer({
+      context: {
+        app: {
+          isPremiumTier: true,
+          isGlobalAdmin: true,
+          currentUser: createMockUser(),
+          config: { partnerships: { enable_primo: true } },
+        },
+      },
+    });
+
+    render(
+      <QueriesTable
+        queries={[]}
+        totalQueriesCount={0}
+        hasNextResults={false}
+        curTeamScopeQueriesPresent
+        isLoading={false}
+        onDeleteQueryClick={jest.fn()}
+        currentTeamId={1}
+        isPremiumTier
+      />
+    );
+
+    expect(screen.getByText("No reports yet")).toBeInTheDocument();
+    expect(
+      screen.queryByText("No reports for this fleet")
+    ).not.toBeInTheDocument();
   });
 
   it("Renders inherited global queries and team queries when viewing a team", async () => {
@@ -241,9 +286,6 @@ describe("QueriesTable", () => {
         curTeamScopeQueriesPresent: true,
         isLoading: false,
         onDeleteQueryClick: jest.fn(),
-        isOnlyObserver: false,
-        isObserverPlus: false,
-        isAnyTeamObserverPlus: false,
         currentTeamId: 1,
       },
     ];
@@ -263,7 +305,7 @@ describe("QueriesTable", () => {
     });
   });
 
-  it("renders the 'no-matching' empty state when a search string is entered that matches no queries", async () => {
+  it("renders the 'no-matching' empty state when a search string is entered that matches no reports", async () => {
     const testData: IQueriesTableProps = {
       queries: [],
       totalQueriesCount: 0,
@@ -271,9 +313,6 @@ describe("QueriesTable", () => {
       curTeamScopeQueriesPresent: true,
       isLoading: false,
       onDeleteQueryClick: jest.fn(),
-      isOnlyObserver: false,
-      isObserverPlus: false,
-      isAnyTeamObserverPlus: false,
       currentTeamId: 1,
       queryParams: {
         query: "dont match me bro",
@@ -281,7 +320,7 @@ describe("QueriesTable", () => {
     };
     // will have no context to get current user from
     renderAsPremiumGlobalAdmin(<QueriesTable {...testData} />);
-    expect(screen.getByText("No matching queries")).toBeInTheDocument();
+    expect(screen.getByText("No matching reports")).toBeInTheDocument();
   });
 
   it("Renders an observer can run badge and tooltip for a observer can run query", async () => {
@@ -309,9 +348,6 @@ describe("QueriesTable", () => {
         curTeamScopeQueriesPresent
         isLoading={false}
         onDeleteQueryClick={jest.fn()}
-        isOnlyObserver={false}
-        isObserverPlus={false}
-        isAnyTeamObserverPlus={false}
         currentTeamId={1}
       />
     );
@@ -322,7 +358,7 @@ describe("QueriesTable", () => {
       });
 
       expect(
-        screen.getByText("Observers can run this query.")
+        screen.getByText("Observers can run this report.")
       ).toBeInTheDocument();
     });
   });
@@ -349,9 +385,6 @@ describe("QueriesTable", () => {
         curTeamScopeQueriesPresent
         isLoading={false}
         onDeleteQueryClick={jest.fn()}
-        isOnlyObserver={false}
-        isObserverPlus={false}
-        isAnyTeamObserverPlus={false}
         currentTeamId={1}
       />
     );
@@ -362,7 +395,7 @@ describe("QueriesTable", () => {
       });
 
       expect(
-        screen.getByText("This query runs on all hosts.")
+        screen.getByText("This report runs on all hosts.")
       ).toBeInTheDocument();
     });
   });
@@ -388,9 +421,6 @@ describe("QueriesTable", () => {
         curTeamScopeQueriesPresent
         isLoading={false}
         onDeleteQueryClick={jest.fn()}
-        isOnlyObserver={false}
-        isObserverPlus={false}
-        isAnyTeamObserverPlus={false}
         currentTeamId={undefined}
       />
     );
@@ -408,7 +438,7 @@ describe("QueriesTable", () => {
       },
     });
 
-    const { container, user } = render(
+    const { user } = render(
       <QueriesTable
         queries={[...testTeamQueries, ...testGlobalQueries]}
         totalQueriesCount={4}
@@ -416,9 +446,6 @@ describe("QueriesTable", () => {
         curTeamScopeQueriesPresent
         isLoading={false}
         onDeleteQueryClick={jest.fn()}
-        isOnlyObserver={false}
-        isObserverPlus={false}
-        isAnyTeamObserverPlus={false}
         currentTeamId={1}
       />
     );

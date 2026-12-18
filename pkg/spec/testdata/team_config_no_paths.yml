@@ -1,5 +1,5 @@
 name: Team1
-team_settings:
+settings:
   secrets:
     - secret: "SampleSecret123"
     - secret: "ABC"
@@ -7,7 +7,6 @@ team_settings:
     failing_policies_webhook:
       enable_failing_policies_webhook: true
       destination_url: https://example.tines.com/webhook
-      policy_ids: [1, 2, 3, 4, 5, 6, 7, 8, 9]
   features:
     enable_host_users: true
     enable_software_inventory: true
@@ -30,19 +29,21 @@ agent_options:
       logger_tls_endpoint: /api/v1/osquery/log
       pack_delimiter: /
 controls:
-  macos_settings:
-    custom_settings:
+  apple_settings:
+    configuration_profiles:
       - path: ./lib/macos-password.mobileconfig
   windows_settings:
-    custom_settings:
+    configuration_profiles:
       - path: ./lib/windows-screenlock.xml
   scripts:
     - path: ./lib/collect-fleetd-logs.sh
   enable_disk_encryption: true
-  macos_setup:
-    bootstrap_package: null
+  macos_recovery_lock_password_enabled: true
+  windows_require_bitlocker_pin: true
+  setup_experience:
+    macos_bootstrap_package: null
     enable_end_user_authentication: false
-    macos_setup_assistant: null
+    apple_setup_assistant: null
   macos_updates:
     deadline: null
     minimum_version: null
@@ -59,8 +60,18 @@ controls:
     enable: false
     mode: ""
     webhook_url: ""
-  windows_enabled_and_configured: true
-  windows_migration_enabled: false
+  windows_mdm_enabled: true
+  windows_mdm_migration_enabled: false
+  enable_turn_on_windows_mdm_manually: false
+  windows_entra_tenant_ids: []
+  windows_entra_client_ids: []
+  apple_require_hardware_attestation: false
+  only_allow_apple_business_enrollment: false
+labels:
+  - name: a
+    description: A cool global label
+    query: SELECT 1 FROM osquery_info
+    label_membership_type: dynamic
 queries:
   - name: Scheduled query stats
     description: Collect osquery performance stats directly from osquery
@@ -144,15 +155,31 @@ software:
     - app_store_id: "123456"
   packages:
     - path: ./microsoft-teams.pkg.software.yml
+      labels_include_any:
+        - a
+      categories:
+        - Communication
+        - Productivity
     - url: https://ftp.mozilla.org/pub/firefox/releases/129.0.2/mac/en-US/Firefox%20129.0.2.pkg
       self_service: true
+      labels_exclude_any:
+        - a
   fleet_maintained_apps:
     - slug: slack/darwin
+      version: "4.47.65"
       self_service: true
       categories:
         - Productivity
         - Communication
     - slug: box-drive/windows
+      install_script:
+        path: ./lib/install.sh
+      uninstall_script:
+        path: ./lib/uninstall-box.sh
+      post_install_script:
+        path: ./lib/post-install.sh
+      pre_install_query:
+        path: ./lib/preinstall-query.yml
       self_service: true
       categories:
         - Productivity

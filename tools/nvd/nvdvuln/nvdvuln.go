@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -13,11 +14,10 @@ import (
 	"github.com/fleetdm/fleet/v4/server/fleet"
 	"github.com/fleetdm/fleet/v4/server/mock"
 	"github.com/fleetdm/fleet/v4/server/service"
+	"github.com/fleetdm/fleet/v4/server/vulnerabilities/govulndb"
 	"github.com/fleetdm/fleet/v4/server/vulnerabilities/nvd"
-	"github.com/go-kit/log"
-	"github.com/go-kit/log/level"
 	"github.com/google/go-cmp/cmp"
-	"github.com/shirou/gopsutil/v3/process"
+	"github.com/shirou/gopsutil/v4/process"
 )
 
 func main() {
@@ -108,25 +108,23 @@ func main() {
 		}()
 	}
 
-	logger := log.NewJSONLogger(os.Stdout)
-	logger = log.With(logger, "ts", log.DefaultTimestampUTC)
+	logLevel := slog.LevelInfo
 	if *debug {
-		logger = level.NewFilter(logger, level.AllowDebug())
-	} else {
-		logger = level.NewFilter(logger, level.AllowInfo())
+		logLevel = slog.LevelDebug
 	}
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
+
+	ctx := context.Background()
 
 	if *sync {
 		printf("Syncing into %s...\n", *dbDir)
-		if err := vulnDBSync(*dbDir, *debug, logger); err != nil {
+		if err := vulnDBSync(ctx, *dbDir, *debug, logger); err != nil {
 			panic(err)
 		}
 		if !singleSoftwareSet && !softwareFromURLSet {
 			return
 		}
 	}
-
-	ctx := context.Background()
 
 	var software []fleet.Software
 	if singleSoftwareSet {
@@ -184,7 +182,10 @@ func main() {
 	ds.InsertSoftwareVulnerabilityFunc = func(ctx context.Context, vuln fleet.SoftwareVulnerability, source fleet.VulnerabilitySource) (bool, error) {
 		return true, nil
 	}
-	ds.DeleteOutOfDateVulnerabilitiesFunc = func(ctx context.Context, source fleet.VulnerabilitySource, duration time.Duration) error {
+	ds.InsertSoftwareVulnerabilitiesFunc = func(ctx context.Context, vulns []fleet.SoftwareVulnerability, source fleet.VulnerabilitySource) ([]fleet.SoftwareVulnerability, error) {
+		return vulns, nil
+	}
+	ds.DeleteOutOfDateVulnerabilitiesFunc = func(ctx context.Context, source fleet.VulnerabilitySource, olderThan time.Time) error {
 		return nil
 	}
 
@@ -192,12 +193,20 @@ func main() {
 		return nil, nil
 	}
 
-	ds.DeleteOutOfDateOSVulnerabilitiesFunc = func(ctx context.Context, source fleet.VulnerabilitySource, duration time.Duration) error {
+	ds.DeleteOutOfDateOSVulnerabilitiesFunc = func(ctx context.Context, source fleet.VulnerabilitySource, olderThan time.Time) error {
 		return nil
+	}
+	ds.InsertOSVulnerabilitiesFunc = func(ctx context.Context, vulnerabilities []fleet.OSVulnerability, source fleet.VulnerabilitySource) (int64, error) {
+		return 0, nil
 	}
 
 	printf("Translating software to CPE...\n")
-	err := nvd.TranslateSoftwareToCPE(ctx, ds, *dbDir, logger)
+	goVulnDB, err := govulndb.LoadArtifact(ctx, *dbDir)
+	if err != nil {
+		panic(err)
+	}
+	toolchains := govulndb.ToolchainRulesFrom(ctx, goVulnDB, logger)
+	err = nvd.TranslateSoftwareToCPE(ctx, ds, *dbDir, logger, []func(*fleet.Software) bool{toolchains.IsToolchainInstall})
 	if err != nil {
 		panic(err)
 	}
@@ -206,7 +215,7 @@ func main() {
 		return
 	}
 	printf("Translating CPEs to CVEs...\n")
-	vulns, err := nvd.TranslateCPEToCVE(ctx, ds, *dbDir, logger, true, 1*time.Hour)
+	vulns, err := nvd.TranslateCPEToCVE(ctx, ds, *dbDir, logger, true, time.Now().Add(-time.Hour))
 	if err != nil {
 		panic(err)
 	}
@@ -296,13 +305,17 @@ func (s *softwareIterator) Close() error {
 	return nil
 }
 
-func vulnDBSync(vulnDBDir string, debug bool, logger log.Logger) error {
+func vulnDBSync(ctx context.Context, vulnDBDir string, debug bool, logger *slog.Logger) error {
 	opts := nvd.SyncOptions{
 		VulnPath: vulnDBDir,
 		Debug:    debug,
 	}
-	err := nvd.Sync(opts, logger)
+	err := nvd.Sync(ctx, opts, logger)
 	if err != nil {
+		return err
+	}
+	// The Go vulnerability database carries the rules for which software NVD skips.
+	if _, err := govulndb.Refresh(ctx, vulnDBDir); err != nil {
 		return err
 	}
 	return nil
@@ -319,7 +332,7 @@ func getSoftwareFromURL(url, apiToken string, debug bool) []fleet.Software {
 	}
 	apiClient.SetToken(apiToken)
 
-	software, err := apiClient.ListSoftwareVersions("")
+	software, _, err := apiClient.ListSoftwareVersions("")
 	if err != nil {
 		panic(err)
 	}

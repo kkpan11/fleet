@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -32,6 +33,10 @@ const wixDownload = "https://github.com/wixtoolset/wix3/releases/download/wix314
 // BuildMSI builds a Windows .msi.
 // Note: this function is not safe for concurrent use
 func BuildMSI(opt Options) (string, error) {
+	// fleetctl's default, so the update targets below and the file name agree.
+	if opt.Architecture == "" {
+		opt.Architecture = ArchAmd64
+	}
 	tmpDir, err := initializeTempDir()
 	if err != nil {
 		return "", err
@@ -52,11 +57,7 @@ func BuildMSI(opt Options) (string, error) {
 	updateOpt := update.DefaultOptions
 
 	updateOpt.RootDirectory = orbitRoot
-	if opt.Architecture == ArchAmd64 {
-		updateOpt.Targets = update.WindowsTargets
-	} else {
-		updateOpt.Targets = update.WindowsArm64Targets
-	}
+	updateOpt.Targets = windowsUpdateTargets(opt)
 	updateOpt.ServerCertificatePath = opt.UpdateTLSServerCertificate
 
 	if opt.UpdateTLSClientCertificate != "" {
@@ -66,20 +67,6 @@ func BuildMSI(opt Options) (string, error) {
 		}
 		updateOpt.ClientCertificate = &updateClientCrt
 	}
-
-	if opt.Desktop {
-		if opt.Architecture == ArchArm64 {
-			updateOpt.Targets[constant.DesktopTUFTargetName] = update.DesktopWindowsArm64Target
-		} else {
-			updateOpt.Targets[constant.DesktopTUFTargetName] = update.DesktopWindowsTarget
-		}
-		// Override default channel with the provided value.
-		updateOpt.Targets.SetTargetChannel(constant.DesktopTUFTargetName, opt.DesktopChannel)
-	}
-
-	// Override default channels with the provided values.
-	updateOpt.Targets.SetTargetChannel(constant.OrbitTUFTargetName, opt.OrbitChannel)
-	updateOpt.Targets.SetTargetChannel(constant.OsqueryTUFTargetName, opt.OsquerydChannel)
 
 	updateOpt.ServerURL = opt.UpdateURL
 	if opt.UpdateRoots != "" {
@@ -104,11 +91,35 @@ func BuildMSI(opt Options) (string, error) {
 	if semver.Compare(orbitVersion, "v1.28.0") >= 0 {
 		opt.EnableEndUserEmailProperty = true
 	}
+	// v1.55.0 introduced EUA_TOKEN property for MSI package: https://github.com/fleetdm/fleet/issues/41379
+	if semver.Compare(orbitVersion, "v1.55.0") >= 0 {
+		opt.EnableEUATokenProperty = true
+	}
+	if opt.WindowsZeroTouch {
+		if err := checkWindowsZeroTouchOrbitVersion(orbitVersion); err != nil {
+			return "", err
+		}
+	}
 
 	// Write files
 
-	if err := writeSecret(opt, orbitRoot); err != nil {
-		return "", fmt.Errorf("write enroll secret: %w", err)
+	// Don't write the dummy enroll secret to secret.txt. The installer will supply it on install and writing it
+	// here can cause "dummy" to attempt to be used as the secret, which will of course fail
+	if opt.EnrollSecret != constant.UnusedFlagKeyword {
+		if err := writeSecret(opt, orbitRoot); err != nil {
+			return "", fmt.Errorf("write enroll secret: %w", err)
+		}
+	}
+
+	if opt.WindowsZeroTouch {
+		// Outside root, which is harvested into fleetd's directory: the template installs it in Windows' Setup\Scripts.
+		tagDir := filepath.Join(tmpDir, "zero-touch")
+		if err := secure.MkdirAll(tagDir, constant.DefaultDirMode); err != nil {
+			return "", fmt.Errorf("create zero-touch dir: %w", err)
+		}
+		if err := os.WriteFile(filepath.Join(tagDir, "DisableCMDRequest.TAG"), nil, constant.DefaultFileMode); err != nil {
+			return "", fmt.Errorf("write DisableCMDRequest.TAG: %w", err)
+		}
 	}
 
 	if err := writeOsqueryFlagfile(opt, orbitRoot); err != nil {
@@ -176,24 +187,29 @@ func BuildMSI(opt Options) (string, error) {
 	absWixDir := opt.LocalWixDir
 	wineChecked := false
 
-	// Download wix for macOS running on arm64, unless a local-wix-dir is provided.
-	// We are using native MSI build on macOS arm64, instead of Docker, because the current fleetdm/wix Docker image is unreliable on macOS arm64.
-	// We are looking into creating a new Docker image for macOS arm64.
-	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && absWixDir == "" {
-		fmt.Println("Detected macOS arm64. fleetctl must use locally installed wine and wix to build the MSI package.")
+	// On macOS without --local-wix-dir, the default path uses Docker.
+	// For backwards compatibility with existing pipelines that rely
+	// on the legacy Wine + auto-downloaded WiX flow, fall back to that
+	// path if Docker isn't available — but warn that it's deprecated.
+	if runtime.GOOS == "darwin" && !opt.NativeTooling && absWixDir == "" {
+		if dockerErr := checkDockerAvailable(); dockerErr != nil {
+			fmt.Printf("\nWARNING: Docker is not available (%s).\n", dockerErr)
+			fmt.Println("Falling back to Wine + auto-downloaded WiX toolset. This path is deprecated")
+			fmt.Println("and will be removed in a future release. Install Docker Desktop to use the")
+			fmt.Println("supported path: https://docs.docker.com/get-docker")
+			fmt.Println()
 
-		// Ensure wine is installed before downloading wix
-		if err = checkWine(false); err != nil {
-			return "", err
-		}
-		wineChecked = true
+			if err = checkWine(false); err != nil {
+				return "", err
+			}
+			wineChecked = true
 
-		fmt.Printf("Downloading wix from %s\n", wixDownload)
-		client := fleethttp.NewClient()
-		absWixDir = filepath.Join(tmpDir, "wix")
-		err = downloadAndExtractZip(client, wixDownload, absWixDir)
-		if err != nil {
-			return "", err
+			fmt.Printf("Downloading wix from %s\n", wixDownload)
+			client := fleethttp.NewClient(fleethttp.WithNoTimeout())
+			absWixDir = filepath.Join(tmpDir, "wix")
+			if err = downloadAndExtractZip(client, wixDownload, absWixDir); err != nil {
+				return "", err
+			}
 		}
 	}
 
@@ -204,6 +220,11 @@ func BuildMSI(opt Options) (string, error) {
 		}
 		if err = checkWine(wineChecked); err != nil {
 			return "", err
+		}
+	} else if !opt.NativeTooling {
+		// Without this, a stopped or still-starting Docker only surfaces as "heat failed".
+		if err := checkDockerAvailable(); err != nil {
+			return "", fmt.Errorf("Docker isn't running. Building a Windows (.msi) package requires Docker. If Docker Desktop is still starting, wait until it's running, then try again: %w", err)
 		}
 	}
 	if err := wix.Heat(tmpDir, opt.NativeTooling, absWixDir); err != nil {
@@ -222,10 +243,7 @@ func BuildMSI(opt Options) (string, error) {
 		return "", fmt.Errorf("build package: %w", err)
 	}
 
-	filename := "fleet-osquery.msi"
-	if opt.Architecture == ArchArm64 {
-		filename = "fleet-osquery-arm64.msi"
-	}
+	filename := msiFilename(opt)
 	if opt.NativeTooling {
 		filename = filepath.Join("build", filename)
 	}
@@ -237,16 +255,67 @@ func BuildMSI(opt Options) (string, error) {
 	return filename, nil
 }
 
+// windowsUpdateTargets returns the update targets a Windows package bundles, with the channels from opt. It returns a copy:
+// written into the package-level maps, targets and channels would carry over to the next package built by the same process.
+func windowsUpdateTargets(opt Options) update.Targets {
+	targets := update.WindowsArm64Targets
+	if opt.Architecture == ArchAmd64 {
+		targets = update.WindowsTargets
+	}
+	targets = maps.Clone(targets)
+	if opt.Desktop {
+		if opt.Architecture == ArchArm64 {
+			targets[constant.DesktopTUFTargetName] = update.DesktopWindowsArm64Target
+		} else {
+			targets[constant.DesktopTUFTargetName] = update.DesktopWindowsTarget
+		}
+		targets.SetTargetChannel(constant.DesktopTUFTargetName, opt.DesktopChannel)
+	}
+	if opt.WindowsZeroTouch {
+		// Same architecture as orbit, which looks for the components of its own.
+		if opt.Architecture == ArchAmd64 {
+			targets[update.WindowsSignInTargetName] = update.WindowsSignInTarget
+		} else {
+			targets[update.WindowsSignInTargetName] = update.WindowsSignInArm64Target
+		}
+	}
+	targets.SetTargetChannel(constant.OrbitTUFTargetName, opt.OrbitChannel)
+	targets.SetTargetChannel(constant.OsqueryTUFTargetName, opt.OsquerydChannel)
+	return targets
+}
+
+func msiFilename(opt Options) string {
+	if opt.CustomOutfile != "" {
+		return opt.CustomOutfile
+	}
+	arch := opt.Architecture
+	if arch == "" {
+		arch = ArchAmd64
+	}
+	return outputFilename("windows", arch, "msi", opt)
+}
+
 func checkWine(wineChecked bool) error {
 	if !wineChecked && runtime.GOOS == "darwin" {
 		// Ensure wine is installed
 		cmd := exec.Command(wix.WineCmd, "--version")
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf(
-				"%s failed. Is Wine installed? Creating a fleetd agent for Windows (.msi) requires Wine. To install Wine see the script here: https://fleetdm.com/install-wine %w",
+				"%s failed. Is Wine installed? %w",
 				wix.WineCmd, err,
 			)
 		}
+	}
+	return nil
+}
+
+// checkDockerAvailable returns nil if the docker CLI is on PATH and the Docker
+// daemon is reachable. Otherwise it returns an error summarizing what went
+// wrong, which callers can use to decide whether to fall back to another path.
+func checkDockerAvailable() error {
+	cmd := exec.Command("docker", "version")
+	if err := cmd.Run(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -380,7 +449,7 @@ func createVersionInfo(vParts []string, manifestPath string) (*goversioninfo.Ver
 		},
 		StringFileInfo: goversioninfo.StringFileInfo{
 			Comments:         "Fleet osquery",
-			CompanyName:      "Fleet Device Management (fleetdm.com)",
+			CompanyName:      constant.AgentPublisher,
 			FileDescription:  "Fleet osquery installer",
 			FileVersion:      version,
 			InternalName:     "",
@@ -543,7 +612,7 @@ func extractZipFile(archiveReader *zip.File, destPath string) error {
 		}
 	} else {
 		// Create all needed directories
-		if os.MkdirAll(filepath.Dir(finalPath), 0o755) != nil {
+		if err := os.MkdirAll(filepath.Dir(finalPath), 0o755); err != nil {
 			return fmt.Errorf("could not create directory %s: %w", filepath.Dir(finalPath), err)
 		}
 
@@ -558,6 +627,21 @@ func extractZipFile(archiveReader *zip.File, destPath string) error {
 		if _, err = io.Copy(destinationFile, archiveFile); err != nil {
 			return fmt.Errorf("could not write file %s: %w", finalPath, err)
 		}
+	}
+	return nil
+}
+
+// windowsZeroTouchMinOrbitVersion is the first fleetd that runs Windows zero-touch setup. Semver orders a prerelease before its
+// release, and fleetd has shipped releases such as v1.46.0-1, so the minimum is the lowest prerelease of v1.66.0.
+const windowsZeroTouchMinOrbitVersion = "v1.66.0-0"
+
+// checkWindowsZeroTouchOrbitVersion refuses a zero-touch package for an older fleetd, which would block Shift+F10 in Windows setup
+// with no sign-in screen and nothing to take the block down. A version that doesn't parse, such as a local build's, is let through.
+func checkWindowsZeroTouchOrbitVersion(orbitVersion string) error {
+	if semver.IsValid(orbitVersion) && semver.Compare(orbitVersion, windowsZeroTouchMinOrbitVersion) < 0 {
+		minVersion := strings.TrimPrefix(strings.TrimSuffix(windowsZeroTouchMinOrbitVersion, "-0"), "v")
+		return fmt.Errorf("--zero-touch needs fleetd %s or later, and the orbit channel has %s",
+			minVersion, strings.TrimPrefix(orbitVersion, "v"))
 	}
 	return nil
 }

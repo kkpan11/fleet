@@ -1,6 +1,6 @@
 # Using bioutil to verify Touch ID/biometric utilization
 
-![Apple TouchID](../website/assets/images/articles/bioutil@2x.png)
+![Apple TouchID](../website/assets/images/articles/bioutil-1600x900@2x.png)
 
 ## Intro
 
@@ -61,17 +61,17 @@ echo "JSON written to $OUTPUT_FILE."
 
 ## Deploying the script via Fleet
 
-In this example, we just want to check a 'snapshot' of our fleet's configuration, but this script could also be added to a crobtab to generate refreshed data on a set interval.
+In this example, we just want to check a 'snapshot' of our fleet's configuration, but this script could also be added to a crontab to generate refreshed data on a set interval.
 
 From the Fleet UI, select **Controls** > **Scripts** and upload the script from the previous step.
 
-Now, navigate to **Policies** > **Add policy**. In this example, we want to use [policy automation](https://fleetdm.com/guides/policy-automation-run-script) to look for the existance of the config file - `biometric_config.json` and if this doesn't exist on the host, run the aformentioned script to generate the output. 
+Now, navigate to **Policies** > **Add policy**. In this example, we want to use [policy automation](https://fleetdm.com/guides/policy-automation-run-script) to look for the existence of the config file - `biometric_config.json` and if this doesn't exist on the host, run the aforementioned script to generate the output. 
 
 Use the following query to build your policy:
 
 `SELECT 1 FROM file WHERE path = '/opt/orbit/biometric_config.json`
 
-Save this policy and select **Manage automations** > **Run script** to bring up the modal where we will tie a failure of this policy (i.e. file does not exist) to script execution.
+Save this policy. Then, on the **Policies** page, select the pencil icon in the policy's **Automation** column, choose **Run script** from the **Automation** dropdown, and select the script. Now a failure of this policy (the file doesn't exist) runs the script.
 
 ## Reading the config data
 
@@ -79,7 +79,7 @@ At this point, we know that the file we want to read, `biometric_config.json` ex
 
 `SELECT * FROM parse_json WHERE path = '/opt/orbit/biometric_config.json'`
 
-![bioutil example query](../website/assets/images/articles/bioutil-command.png)
+![bioutil example query](../website/assets/images/articles/bioutil-command-1459x192@2x.png)
 
 If you just wanted to return the number of enrolled fingerprints, use a query like such:
 
@@ -106,4 +106,4 @@ For more tips and detailed guides, don’t forget to check out the Fleet
 <meta name="category" value="guides">
 <meta name="publishedOn" value="2024-12-29">
 <meta name="description" value="Streamline Biometric Security with bioutil and Fleet">
-<meta name="articleImageUrl" value="../website/assets/images/articles/bioutil@2x.png">
+<meta name="articleImageUrl" value="../website/assets/images/articles/bioutil-1600x900@2x.png">

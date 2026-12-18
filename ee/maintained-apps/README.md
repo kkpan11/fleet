@@ -1,13 +1,14 @@
 # Fleet-maintained apps (FMA)
 
-## Adding a new app
+> **Using Claude Code?** The `fleet-maintained-apps` skill ([.claude/skills/fleet-maintained-apps/SKILL.md](../../.claude/skills/fleet-maintained-apps/SKILL.md)) automates this workflow and bakes in the gotchas this README doesn't cover — verifying the installed app's identity with `msiinfo`/`PlistBuddy` instead of trusting winget/cask metadata, handling bootstrapper installers, parsing unquoted `UninstallString`s, version-matching quirks, and more. Just ask it to "add X as a macOS/Windows FMA."
 
-1. Decide on a source for the app's metadata. We currently support homebrew as a source for macOS apps.
-2. Find that app's metadata. For homebrew, you can visit https://formulae.brew.sh/ and find the app there.
-3. Create a new file called `$YOUR_APP_NAME.json` in the `inputs/$SOURCE` directory. For
-   example, if you wanted to add Box Drive and use homebrew as the source, you would create the
-   file `inputs/homebrew/box-drive.json`.
-4. Fill out the file according to the [breakdown below](#input-file-schema). For our example Box Drive app, it would look like this:
+## Adding a new app (macOS)
+
+1. Find the app's metadata in its [Homebrew formulae](https://formulae.brew.sh/)
+2. Create a new manifest file called `$YOUR_APP_NAME.json` in the `inputs/homebrew/` directory. For
+   example, if you wanted to add Box Drive, create the file `inputs/homebrew/box-drive.json`. 
+3. Fill out the file according to the [input schema below](#macos-input-file-schema). For our example Box Drive app, it would look like this:
+
    ```json
    {
       "name": "Box Drive",
@@ -15,96 +16,248 @@
       "unique_identifier": "com.box.desktop",
       "token": "box-drive",
       "installer_format": "pkg",
-      "pre_uninstall_scripts": [
-         "(cd /Users/$LOGGED_IN_USER; sudo -u $LOGGED_IN_USER fileproviderctl domain remove -A com.box.desktop.boxfileprovider)",
-         "(cd /Users/$LOGGED_IN_USER; sudo -u $LOGGED_IN_USER /Applications/Box.app/Contents/MacOS/fpe/streem --remove-fpe-domain-and-archive-unsynced-content Box)",
-         "(cd /Users/$LOGGED_IN_USER; sudo -u $LOGGED_IN_USER /Applications/Box.app/Contents/MacOS/fpe/streem --remove-fpe-domain-and-preserve-unsynced-content Box)",
-         "(cd /Users/$LOGGED_IN_USER; defaults delete com.box.desktop)",
-         "echo \"${LOGGED_IN_USER} ALL = (root) NOPASSWD: /Library/Application\\ Support/Box/uninstall_box_drive_r\" >> /etc/sudoers.d/box_uninstall"
-      ],
-      "post_uninstall_scripts": ["rm /etc/sudoers.d/box_uninstall"]
+      "default_categories": ["Productivity"]
    }
    ```
-5. Open a PR to the `fleet` repository with the new app file. This will trigger a CI job which will automatically update your PR with the required output files. These files contain important data such as the install and uninstall scripts for the app.
-6. The [#g-software product group](https://fleetdm.com/handbook/company/product-groups#software-group) will review the PR and test the app. Once approved and merged, the app should appear in the Fleet-maintained apps section when adding new software to Fleet.
 
-### Input file schema
+4. Run the following command from the root of the Fleet repo to generate the app's output data:
 
-#### `name`
-This is the user-facing name of the application.
+    ```bash
+   go run cmd/maintained-apps/main.go --slug="<slug-name>" --debug
+   ```
 
-#### `unique_identifier`
-This is the platform-specific unique identifier for the app. On macOS, this is the app's bundle identifier.
+5. The contributor is responsible for adding the icon to Fleet (e.g. the TypeScript and website PNG components of [#29175](https://github.com/fleetdm/fleet/pull/29175/files)). These are generated using the [generate-icons](https://github.com/fleetdm/fleet/tree/main/tools/software/icons) script. **The script automatically adds the import statement and map entry to `frontend/pages/SoftwarePage/components/icons/index.ts`**, so you don't need to manually update the index file.
 
-#### `token`
-This is the identifier used by homebrew for the app; it is the `token` field on the homebrew API response.
+6. Add a description for the app in `outputs/apps.json` file. You can use descriptions from [Homebrew formulae](https://formulae.brew.sh/). For consistency and presentation on the website, the description should follow sentence casing and the following format: `<App Name>` is a(n) (copy description from Homebrew)., making sure to end with a `.`.
 
-#### `installer_format`
-This is the file format for the app's installer. Currently supported values are:
-- `zip`
-- `dmg`
-- `pkg`
+7. Open a PR to the `fleet` repository with the above changes. The [#g-software Engineering Manager (EM)](https://fleetdm.com/handbook/company/product-groups#software-group) is automatically added reviewer. Also, @ mention the [Fleet-maintained apps DRI](https://fleetdm.com/handbook/company/communications#:~:text=Fleet%2Dmaintained%20apps).
 
-To find the app's installer format, you can look at the `url` field on the homebrew API response. The installer's extension should be at the end of this URL. 
+8. If the app passes automated tests, it is approved and merged. The EM reviews the PR within 3 business days. The app should appear shortly in the Fleet-maintained apps section when adding new software to Fleet. The app icon will not appear in Fleet until the following release.
 
-Sometimes the file type is not included in the installer's URL. In this case, you can download the installer and use the extension of the downloaded file.
+### macOS input file schema
 
-#### `slug`
-The `slug` identifies a specific app and platform combination. It is used to name the manifest files that contain the metadata that Fleet needs to add, install, and uninstall this app. 
+| Name                    | Type | Description                                                                                                                                                                                                                                   |
+|--------------------------|-----------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `name`                   | string       | **Required.** User-facing name of the application.                                                                                                                                                                                                          |
+| `unique_identifier`      | string       | **Required.** Platform-specific unique identifier (e.g., bundle identifier on macOS).                                                                                                                                                                       |
+| `token`                  | string       | **Required.** Homebrew's unique identifier. It's the `token` field of the Homebrew API response.                                                                                                                                                                   |
+| `installer_format`       | string       | **Required.** File format of the installer (`zip`, `dmg`, `pkg`). Determine via the file extension in the Homebrew API `url` field or by downloading the installer if the extension isn’t present.                                                         |
+| `slug`                   | string       | **Required.** Identifies the app/platform combination (e.g., `box-drive/darwin`). Used to name manifest files and reference the app in [Fleet's best practice GitOps](https://fleetdm.com/docs/configuration/yaml-files#fleet-maintained-apps). Format: `<app-name>/<platform>`, where app name is filesystem-friendly and platform is `darwin`.             |
+| `default_categories`     | string       | **Required.** Default categories for self-service if none are specified. Valid values: `Browsers`, `Communication`, `Developer Tools`, `Productivity`.                                                                                                      |
+| `pre_uninstall_scripts`  | string        | Command lines run **before** the generated uninstall script (e.g., for [Box](inputs/homebrew/box-drive.json)).                                                                                                                                                                  |
+| `post_uninstall_scripts` | string        | Command lines run **after** the generated uninstall script (e.g., for [Box](inputs/homebrew/box-drive.json)).                                                                                                                                                                   |
+| `install_script_path`    | string        | Filepath to a custom install script (`.sh`). Overrides the generated install script. Script must be placed in `inputs/homebrew/scripts/`.                                                                                                      |
+| `uninstall_script_path`  | string        | Filepath to a custom uninstall script (`.sh`). Overrides the generated uninstall script. Cannot be used together with `pre_uninstall_scripts` or `post_uninstall_scripts`. Script must be placed in `inputs/homebrew/scripts/`.                 |
+| `cask_path`              | string        | **Internal use only.** Path (relative to the repo root) to a local file containing the cask JSON in the same schema as `https://formulae.brew.sh/api/cask/<token>.json`. Used by Fleet to commit cask metadata for third-party taps directly into this repo under [`inputs/homebrew/custom-tap/`](inputs/homebrew/custom-tap/). Contributors shouldn't set it. See [Ingesting apps from a custom tap](#ingesting-apps-from-a-custom-tap) below. |
+| `parenthesized_build_version` | boolean | Set to `true` when the app's `CFBundleShortVersionString` includes a build number in parentheses (e.g., Adobe DNG Converter's `18.7 (2743)`) and its `CFBundleVersion` doesn't match the cask version. The patch policy then compares only the release before the parentheses. Otherwise, osquery treats outdated versions as up to date. If `CFBundleVersion` matches the cask version (e.g., Zoom's `7.2.5.90525`), compare `bundle_version` in a per-token patched query instead. |
 
-The slug is composed of a filesystem-friendly version of the app name, and an operating system platform identifier, separated by a `/`.
+### Ingesting apps from a custom tap
 
-For the app name part, use `-` to separate words if necessary, for example `adobe-acrobat-reader`. 
+> **Internal use only.** The `custom-tap/` folder is reserved for apps the Fleet team maintains directly. Don't add or change casks there in a contribution. If an app isn't in [`Homebrew/homebrew-cask`](https://github.com/Homebrew/homebrew-cask), contribute the cask upstream first, then add the app with the standard flow above.
 
-The platform part can be any of these values:
-- `darwin`
-
-For example, use a `slug` of `box-drive/darwin` for Box Drive on macOS.
-
-#### `pre_uninstall_scripts`
-These are command lines that will be run _before_ the generated uninstall script is executed.
-
-#### `post_uninstall_scripts`
-These are command lines that will be run _after_ the generated uninstall script is executed.
-
-### Testing
-
-Fleet tests every Fleet-maintained app. For new apps, start at step 1. For updates to existing apps, skip to step 5.
-
-1. When a pull request (PR) is opened in `inputs/`, the [#g-software Engineering Manager (EM)](https://fleetdm.com/handbook/company/product-groups#software-group) is automatically added as reviewer.
-2. The EM is responsible for making sure that the `name` for the new app matches the name that shows up in Fleet's software inventory. If the name doesn't match or if the name is not user-friendly, the EM will bring it to #g-software design review. This way, when the app is added to Fleet, the app will be matched with the app that comes back in software inventory.
-3. Then, the EM builds the app's `outputs/` on the same PR by running the following command:
+Apps that live in a third-party Homebrew tap (not `Homebrew/homebrew-cask`) are not proxied by `https://formulae.brew.sh/api/`. To ingest them, commit both the `.rb` source and the generated `.json` into [`inputs/homebrew/custom-tap/`](inputs/homebrew/custom-tap/), laid out like a Homebrew tap:
 
 ```
-go run cmd/maintained-apps/main.go
+custom-tap/
+├── Casks/<token>.rb      # Cask DSL source
+├── api/<token>.json      # Generated with regenerate.sh
+└── regenerate.sh         # Rebuild api/*.json from Casks/*.rb
 ```
 
-4. At this time, @eashaw and a Product Designer are added to the PR. Eric adds the icon for [fleetdm.com/app-library](https://fleetdm.com/app-library).
-5. The Product Designer is responsible for testing the app. If the app is a new app, add an icon for the app to the PR. To add the icon, add the SVG as a comment to the PR and then ask the contributor to add the SVG to their PR [like this](https://github.com/fleetdm/fleet/pull/28332/files#diff-3728cfaafa50a41f6b017a4ef6ab64f7ce99034a9e90ed46421670f76a2db17f). Also, ask them to update the `index.ts` file [like this](https://github.com/fleetdm/fleet/pull/28332/files#diff-628095892e1d16090be1db6cc1a5c9cebc65248c32a8b1312385394818f2907b).
-6. Head to [Render](https://dashboard.render.com/) and sign-in using the credentials in shared 1Password under "Render for testing software". In Render, select **fleet** and, in the left-side bar, select **Environment**. In the **Environment Variables** section, select **Edit**, and udpate the `FLEET_DEV_MAINTAINED_APPS_BASE_URL` environment variable with the following value:
+1. Write the cask DSL in `inputs/homebrew/custom-tap/Casks/<token>.rb`.
+2. Run `./regenerate.sh` from inside `custom-tap/` to produce `api/<token>.json`. Requires macOS with Homebrew and `jq`.
+3. In the app's input manifest (`inputs/homebrew/<token>.json`), set `cask_path` to `ee/maintained-apps/inputs/homebrew/custom-tap/api/<token>.json`. See `inputs/homebrew/druva-insync.json` for an example.
 
+See [`inputs/homebrew/custom-tap/README.md`](inputs/homebrew/custom-tap/README.md) for the full contributor flow. Apps without `cask_path` continue to be fetched from `formulae.brew.sh`.
+
+## Adding a new app (Windows)
+
+1. Find the Winget `PackageIdentifier` in the relevant [winget-pkgs repo manifest](https://github.com/microsoft/winget-pkgs/tree/master/manifests).
+
+2. Get the unique identifier that Fleet will use for matching the software with software inventory:
+  - On a test Windows host, install the app manually, then run the following PowerShell script that correlates to the defined `installer_scope`:
+    - Machine scope: `Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object {$_.DisplayName -like '*<App Name>*'} | Select-Object DisplayName, DisplayVersion, Publisher`
+    - User scope: `Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object {$_.DisplayName -like '*<App Name>*'} | Select-Object DisplayName, DisplayVersion, Publisher`
+
+If the `unique_identifier` doesn't match the `DisplayName`, then Fleet will incorrectly create two software titles when the Fleet-maintained app is added and later installed. One title for the Fleet-maintained app and a separate title for the inventoried software.
+
+3. Fill out the file according to the [input schema](#windows-input-file-schema). For example, Box Drive looks like this:
+
+```json
+{
+  "name": "Box Drive",
+  "slug": "box-drive/windows",
+  "package_identifier": "Box.Box",
+  "unique_identifier": "Box",
+  "installer_arch": "x64",
+  "installer_type": "msi",
+  "installer_scope": "machine",
+  "default_categories": ["Productivity"]
+}
 ```
-FLEET_DEV_MAINTAINED_APPS_BASE_URL: https://raw.githubusercontent.com/fleetdm/fleet/refs/heads/<PR-branch-name>/ee/maintained-apps/outputs
+
+
+4. Run `go run cmd/maintained-apps/main.go --slug="<app-name>/windows" --debug` from the root of the
+   Fleet repo to generate the app's output data, replacing `<app-name>` with your app's name, for example:
+
+```bash
+go run cmd/maintained-apps/main.go --slug="box-drive/windows" --debug
 ```
 
-Make sure you replace the `<PR-branch-name>`.
+5. The contributor is responsible for adding the icon to Fleet (e.g. the TypeScript and website PNG components of [#29175](https://github.com/fleetdm/fleet/pull/29175/files)). These are generated using the [generate-icons](https://github.com/fleetdm/fleet/tree/main/tools/software/icons) script. **The script automatically adds the import statement and map entry to `frontend/pages/SoftwarePage/components/icons/index.ts`**, so you don't need to manually update the index file.
 
-7. Select **Save and deploy**. For updates to existing apps, skip to step 9.
+6. Add a description for the app in outputs/apps.json file. You can use descriptions from the wingest manifest.
 
-8. If the app is a new app, we want to use the PR's [Docker tag](https://hub.docker.com/r/fleetdm/fleet/tags) as the **Image URL** in Render. First, find PR's tag in the ["Docker publish" action](https://github.com/fleetdm/fleet/actions/workflows/goreleaser-snapshot-fleet.yaml) for the PR and select "Publish Docker images." The tag is the last 6-character hash in the output (ex. `f4cd9f7`). Then, in the left-side bar in Render, select **Settings**. In the **Deploy** section, select **Edit** next to **Image**, paste in the Docker tag, and select **Save changes**.
+7. Open a PR to the fleet repository with the above changes. The [#g-software Engineering Manager (EM)](https://fleetdm.com/handbook/company/product-groups#software-group) is automatically added reviewer. Also, @ mention the #g-software Product Designer (PD) in a comment that points them to the new icon. This way, the icon change gets a second pair of eyes.
 
-After testing make sure to change the Image URL back to `docker.io/fleetdm/fleet:main` to clean up for next time.
+8. If the app passes automated tests, it is approved and merged. The EM reviews the PR within 3 business days. The app should appear shortly in the Fleet-maintained apps section when adding new software to Fleet. The app icon will not appear in Fleet until the following release.
 
-> Currently, if the contributor opened a PR from their fork of the fleetdm/fleet repo, Fleet won't publish a Docker tag. To create a Docker tag, create a copy of the contributor's PR in the fleetdm/fleet repo. To do this, create a new branch (ex. `COPY-contributor-PR-name`) and open a PR from the contributors branch to the copy branch. Merge in those changes and open a PR from your copy branch to `main` in fleetdm/fleet.
+### Windows input file schema
 
-9. Head to the [Fleet server for testing software](https://fleet-iibe.onrender.com/).
+| Name                    | Type | Description                                                                                                                                                                                                                                   |
+|--------------------------|-----------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `name`                   | string       | **Required.** User-facing name of the application.                                                                                                                                                                                                          |
+| `unique_identifier`      | string       | **Required.** Platform-specific unique identifier. For Windows, this is the `DisplayName`.                                                                                                                                                                       |
+| `package_identifier`                  | string       | **Required** unless `latest_installer_url` is set. The `PackageIdentifier` from winget. Fleet uses this to pull the correct metadata for the app.                                                                                                                                                             |
+| `latest_installer_url`   | string       | Use instead of `package_identifier` when the app's winget package has stopped updating. Set it to a vendor URL that redirects to the current versioned installer, such as `https://www.tableau.com/downloads/desktop/pc64`. Prefer a link to an `.msi` when the vendor publishes one; otherwise use the `.exe`. The ingester follows the redirect, downloads the installer, and takes the version from its `ProductVersion` (and, for an `.msi`, the upgrade code), so use it only when that version matches the registry `DisplayVersion`. The ingest workflow checks the link on every run and picks up a release when the link starts redirecting to a different URL, so the vendor's redirect target must change with each release (for example, a file name that includes the version). Requires `program_publisher` and an `installer_type` of `msi` or `exe` that matches the downloaded file. |
+| `slug`                   | string       | **Required.** Identifies the app/platform combination (e.g., `box-drive/windows`). Used to name manifest files and reference the app in [Fleet's best practice GitOps](https://fleetdm.com/docs/configuration/yaml-files#fleet-maintained-apps). Format: `<app-name>/<platform>`, where app name is filesystem-friendly and platform is `darwin`.             |
+| `installer_arch`       | string       | **Required.** `x64`, `x86`, or `arm64` (most apps use `x64`). ARM64 builds are separate FMAs with an `-arm64` slug suffix and an `(ARM64)` name suffix, e.g. `firefox@nightly-arm64/windows`; CI validates them on the `windows-11-arm` runner. For `arm64`, the generated `exists` and `patched` queries pass on non-ARM hosts, which can't run those builds; `x64` builds run on ARM through emulation and stay unscoped. When both builds register the same DisplayName, or their MSIs share an upgrade code, they resolve to one software title, so only one of them can be added to a fleet.                                                        |
+| `installer_type`       | string       | **Required.** `exe`, `msi`, `msix`, or `zip` (file type, not vendor tech like "wix")                                                        |
+| `installer_scope`       | string       | **Required.** `machine` or `user` (prefer `machine` for managed installs). A portable `zip` has no installer to choose a scope, so when its winget manifest lists none, either value selects it: use `machine` and have the install script install for all users.                                                        |
+| `nested_installer_type`  | string       | For `zip` installers, only select the winget installer whose `NestedInstallerType` matches this value (e.g., `wix`). Use it when the manifest lists several zips for the same architecture and scope that differ only in what they contain. Paint.NET ships an `exe` setup front end and a `wix` MSI, and only the MSI installs silently as SYSTEM. Use `portable` for a zip that holds the app's files and no installer (see [Portable apps and command-line tools](#portable-apps-and-command-line-tools)).  |
+| `default_categories`     | string       | **Required.** Default categories for self-service if none are specified. Valid values: `Browsers`, `Communication`, `Developer Tools`, `Productivity`.                                                                                                      |
+| `install_script_path`    | string        | Filepath to a custom install script (`.ps1`). Overrides the generated install script. Script must be placed in `inputs/winget/scripts/`. For `.msi` apps, the ingestor automatically generates install scripts. Do not add scripts unless you need to override the generated behavior. For `.exe` apps, you must provide PowerShell scripts that run the installer file directly. Fleet stores the installer and sends it to the host at install time; your script must execute it using the `INSTALLER_PATH` environment variable. The ingester replaces `$PACKAGE_VERSION` in the script with the app's version as a quoted string (`'2.43.0'`), for scripts that register the version themselves.                                                                                                |
+| `uninstall_script_path`  | string        | Filepath to a custom uninstall script (`.ps1`). Overrides the generated uninstall script. Script must be placed in `inputs/winget/scripts/`. For `.msi` apps, the ingestor automatically generates uninstall scripts. Do not add scripts unless you need to override the generated behavior. For `.exe` apps, you must provide a script to uninstall the app. Scripts for `.exe` apps are vendor-specific. Use the vendor’s documented silent uninstall switch or the registered UninstallString (if available), ensuring the script runs silently and returns the installer’s exit code.                  |
+| `fuzzy_match_name`       | boolean       | If the `unique_identifier` doesn't match the `DisplayName`, use `fuzzy_match_name` to specify that Fleet uses "fuzzy matching" to match the Fleet-maintained app and the inventoried software. For example, for Pritunl, the `unique_identifier` is "Pritunl" and the inventories software's `DisplayName` is "Pritunl Client". With `fuzzy_match_name` set to true, Pritunl app will be matched to the inventories software.  |
+| `open_process_names`     | array of strings | Executable filenames the "app is open" (pre-install) query matches, for apps whose process isn't `<name>.exe`. For example, use `["studio64.exe"]` for Android Studio, or several names for an app with more than one executable. Fleet lowercases and escapes the names. Inspect the `Path` property returned by `Get-Process` while the app is open and use its filename, including `.exe`. The displayed `ProcessName` omits the extension.  |
+| `open_process_name_prefix` | string     | Matches any process whose name starts with this prefix (e.g., `onedrive`), for apps whose process names vary. Fleet generates `LOWER(name) LIKE '<prefix>%'` and escapes `%` and `_`, so the prefix matches literally. Can't be combined with `open_process_names`.  |
+| `ignore_upgrade_code`    | boolean       | Set to `true` when the vendor gives every MSI build a new `UpgradeCode` (e.g., QGIS). Fleet links a Windows Fleet-maintained app to its software title by upgrade code, so a per-build code would move the app to a new title with each update. With this set, the title is linked by `unique_identifier` instead, so give each app that sets it a distinct `unique_identifier`.  |
+| `requires_client_os`     | boolean       | Set to `true` when the installer refuses to run on Windows Server SKUs (e.g., Dell Display and Peripheral Manager). Fleet's ingestion ignores this field; CI reads it to route validation to the `windows-11-arm` runner (the only GitHub-hosted client-OS Windows runner) instead of the default Windows Server x64 runner.  |
 
-10. If your laptop is already enrolled to a different Fleet (e.g. dogfood), we want to unenroll it before enrolling it to the Fleet server for testing software. Learn how unenroll your laptop [here](https://fleetdm.com/guides/how-to-uninstall-fleetd).
+#### Portable apps and command-line tools
 
-11. Enroll your laptop to the Fleet server for testing software by selecting **Add** hosts on the **Hosts** page and following the steps to generate Fleet's agent (fleetd) and install it on your laptop.
+Some winget packages, mostly command-line tools, are a zip of the app's files with no installer (`InstallerType: zip` with `NestedInstallerType: portable`). Nothing registers them in **Add or remove programs**, which is what osquery's `programs` table reads, so Fleet couldn't detect them or their version. The app's install script does that work instead. See `inputs/winget/1password-cli.json` and its scripts for an example to copy.
 
-12. Add and test the app: Does the icon look right? Does the app install? Does the app uninstall? Can you open the app once it's installed?
+- Set `installer_type` to `zip`, `nested_installer_type` to `portable`, and `installer_scope` to `machine`.
+- The install script extracts the zip into a folder under `Program Files`, adds that folder to the system `PATH`, and creates a key under `HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall` with `DisplayName`, `DisplayVersion`, and `Publisher`. Set `DisplayVersion` from `$PACKAGE_VERSION` so that it's always the version the patch policy compares against. Use the `DisplayName` as the `unique_identifier`, and the `Publisher` from the winget locale manifest (or set `program_publisher`).
+- Extract into a new folder next to the install folder and then swap the two. Don't extract into a temp folder and move it: a moved folder keeps the temp folder's permissions, and a folder on the system `PATH` must be writable only by administrators.
+- The uninstall script removes the folder, the `PATH` entry, and the registry key. Rename the folder before deleting it, so that a file in use fails the uninstall before anything is removed.
+- Fleet detects the app by its registry key, so a script must never leave the key and the files out of step. Use `-ErrorAction Stop` on the cmdlets that write them, and when a step fails, put back what was there before (the install script) or fail in a state that running the script again finishes (the uninstall script).
+- Set `open_process_names` to the tool's executable (e.g., `["op.exe"]`).
 
-13. If the tests fail, the PD sets the PR to draft, files a bug that links to the PR, and updates the [testing spreadsheet](https://docs.google.com/spreadsheets/d/1H-At5fczHwV2Shm_vZMh0zuWowV7AD7yzHgA0RVN7nQ/edit?gid=0#gid=0).
-    
-14. If the test is successful, the PD approves and merges the PR.
+With the registry entry in place, the generated `exists` and `patched` queries work as they do for any other Windows app.
+
+#### Windows troubleshooting
+
+- App not found in Fleet UI: ensure `apps.json` was updated by the generator and your override URL is correct
+- Install fails silently: confirm your `installer_type`, `installer_arch`, and `installer_scope` match the selected winget installer; run your PowerShell script manually on a test host
+- Uninstall doesn’t remove the app: prefer explicit uninstall scripts; otherwise, ensure the winget manifest exposes `ProductCode` or `UpgradeCode`
+- Hash mismatch errors: if the upstream manifest is in flux, you can set `ignore_hash: true` in the input JSON (use sparingly)
+
+#### Can I do this on macOS?
+
+The instructions below are meant to be run on a Windows host. But, you can run most of this on a macOS host, as well:
+- You can author Windows inputs and run the generator on macOS. The ingester is Go code that fetches data from winget/GitHub and works cross‑platform.
+- To find the PackageName and Publisher, you can look in the locale and installer yaml files in the winget-pkgs repo.
+- Validation and testing still require a Windows host (to verify programs.name and to run install/uninstall).
+
+## Updating existing Fleet-maintained apps
+
+Fleet-maintained apps need to be updated as frequently as possible while maintaining reliability.  This is currently a balancing act as both scenarios below result in customer workflow blocking bugs:
+
+- App vendor updates to installers can break install/uninstall scripts
+- App vendors will deprecate download links for older installers
+
+A Github action periodically creates a PR that updates one or more apps in the catalog by:
+
+- Bumping versions
+- Regenerating install/uninstall scripts
+
+Each app updated in the PR must be validated independently.  Only merge the PR if all apps changed meet the following criteria:
+
+- [X] App can be downloaded using manifest URL
+- [X] App installs successfully on host using manifest install script
+- [X] App exists on host
+- [X] App uninstalls successfully on host using manifest uninstall script
+
+If an app does not pass test criteria:
+
+- [Freeze the app](#freezing-an-existing-fleet-maintained-app)
+- File a bug for tracking
+
+## Editing an app's pre-install query
+
+With patch when closed on, Fleet runs the app's `open` query before an update and installs only if it returns a result (app is closed). To override the generated query:
+
+### macOS
+
+In `ingesters/homebrew/ingester.go`, add a `case` for the app's `token` to the `switch input.Token` block after `GenerateOpenQuery`. Escape `%` as `%%`.
+
+```go
+case "google-chrome", "microsoft-edge", "brave-browser", "vivaldi", "opera", "arc", "comet":
+	out.Queries.Open = fmt.Sprintf(
+		"SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM apps a JOIN processes p ON (p.path = concat(a.path, '/Contents/MacOS/', a.bundle_executable) OR p.path LIKE concat('%%/', a.bundle_identifier, '.code_sign_clone/%%/Contents/MacOS/', a.bundle_executable)) WHERE a.bundle_identifier = '%s' AND a.bundle_executable != '');",
+		out.UniqueIdentifier,
+	)
+```
+
+Add a test in `ingesters/homebrew/ingester_test.go`.
+
+### Windows
+
+The default query checks for a running `<app name>.exe`.
+
+To match other process names, set `open_process_names` in the app's input manifest. Fleet lowercases and escapes the names and generates `LOWER(name) = '...'` (one name) or `LOWER(name) IN (...)` (several):
+
+```json
+"open_process_names": ["7zfm.exe", "7zg.exe"]
+```
+
+ARM64 builds need this too, set to their x64 sibling's executables: the default would look for `<name> (ARM64).exe`.
+
+To match every process whose name starts with a prefix, set `open_process_name_prefix` instead (the two can't be combined):
+
+```json
+"open_process_name_prefix": "onedrive"
+```
+
+To replace the whole query, set `out.Queries.Open` in `ingesters/winget/ingester.go` after `windowsOpenQuery`, in a `switch input.Slug` block (add one if it doesn't exist). Add a test in `ingesters/winget/ingester_test.go`.
+
+```go
+switch input.Slug {
+case "example-app/windows":
+	out.Queries.Open = `SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM processes WHERE LOWER(path) LIKE 'c:\program files\example app\%');`
+}
+```
+
+### Publish
+
+1. Regenerate the output and confirm `open` changed:
+
+   ```bash
+   go run cmd/maintained-apps/main.go --slug="<slug-name>" --debug
+   ```
+
+2. Open a PR.
+
+No Fleet release needed. Fleet servers pick up the new query on the next FMA auto-update, except for apps pinned to a specific version.
+
+## Freezing an existing Fleet-maintained app
+
+If any app fails validation:
+
+1. Do not merge the PR as-is.
+2. Add `"frozen": true"` to the failing app's input file (e.g.,`inputs/homebrew/<app>.json`).
+3. Revert its corresponding output manifest file (e.g., `outputs/<slug>.json`) to the version in the `main` branch:
+
+   ```bash
+   git checkout origin/main -- ee/maintained-apps/outputs/<slug>.json
+   ```
+
+4. Validate changes in the frozen input file by running the following.  This should output no errors and generate no changes.
+
+   ```bash
+   go run cmd/maintained-apps/main.go --slug="<slug>" --debug
+   ```
+
+5. Commit both the input change and the output file revert to the same PR.

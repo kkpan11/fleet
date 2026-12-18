@@ -8,7 +8,6 @@ import (
 	"github.com/fleetdm/fleet/v4/server"
 
 	"github.com/fleetdm/fleet/v4/server/fleet"
-	"github.com/fleetdm/fleet/v4/server/ptr"
 	"github.com/stretchr/testify/require"
 )
 
@@ -38,18 +37,6 @@ func NewQueryWithSchedule(t *testing.T, ds fleet.Datastore, teamID *uint, name, 
 
 func NewQuery(t *testing.T, ds fleet.Datastore, teamID *uint, name, q string, authorID uint, saved bool) *fleet.Query {
 	return NewQueryWithSchedule(t, ds, teamID, name, q, authorID, saved, 0, false)
-}
-
-func NewPack(t *testing.T, ds fleet.Datastore, name string) *fleet.Pack {
-	err := ds.ApplyPackSpecs(context.Background(), []*fleet.PackSpec{{Name: name}})
-	require.Nil(t, err)
-
-	// Loading gives us the timestamps
-	pack, ok, err := ds.PackByName(context.Background(), name)
-	require.True(t, ok)
-	require.NoError(t, err)
-
-	return pack
 }
 
 func NewCampaign(t *testing.T, ds fleet.Datastore, queryID uint, status fleet.DistributedQueryStatus, now time.Time) *fleet.DistributedQueryCampaign {
@@ -106,8 +93,8 @@ func AddAllHostsLabel(t *testing.T, ds fleet.Datastore) {
 	require.NoError(t, err)
 }
 
-func AddBuiltinLabels(t *testing.T, ds fleet.Datastore) {
-	builtins := []*fleet.Label{
+func BuiltinLabels() []*fleet.Label {
+	return []*fleet.Label{
 		{
 			Name:                "All Hosts",
 			Query:               "select 1",
@@ -122,7 +109,7 @@ func AddBuiltinLabels(t *testing.T, ds fleet.Datastore) {
 		},
 		{
 			Name:                "Ubuntu Linux",
-			Query:               "select 1 from os_version where platform = 'ubuntu';",
+			Query:               "select 1 from os_version where platform = 'ubuntu' or platform_like like '%ubuntu%';",
 			LabelType:           fleet.LabelTypeBuiltIn,
 			LabelMembershipType: fleet.LabelMembershipTypeDynamic,
 		},
@@ -177,9 +164,16 @@ func AddBuiltinLabels(t *testing.T, ds fleet.Datastore) {
 			LabelMembershipType: fleet.LabelMembershipTypeManual,
 		},
 		{
+			Name:                "tvOS",
+			Platform:            "tvos",
+			Query:               "",
+			LabelType:           fleet.LabelTypeBuiltIn,
+			LabelMembershipType: fleet.LabelMembershipTypeManual,
+		},
+		{
 			Name:                "Fedora Linux",
 			Platform:            "rhel",
-			Query:               "select 1 from os_version where name = 'Fedora Linux';",
+			Query:               "select 1 from os_version where name like '%fedora%';",
 			LabelType:           fleet.LabelTypeBuiltIn,
 			LabelMembershipType: fleet.LabelMembershipTypeDynamic,
 		},
@@ -191,6 +185,10 @@ func AddBuiltinLabels(t *testing.T, ds fleet.Datastore) {
 			LabelMembershipType: fleet.LabelMembershipTypeManual,
 		},
 	}
+}
+
+func AddBuiltinLabels(t *testing.T, ds fleet.Datastore) {
+	builtins := BuiltinLabels()
 
 	names := fleet.ReservedLabelNames()
 	require.Equal(t, len(builtins), len(names))
@@ -233,6 +231,13 @@ func WithOSVersion(s string) NewHostOption {
 func WithTeamID(teamID uint) NewHostOption {
 	return func(h *fleet.Host) {
 		h.TeamID = &teamID
+	}
+}
+
+// WithHardwareSerial sets the HardwareSerial in NewHost.
+func WithHardwareSerial(s string) NewHostOption {
+	return func(h *fleet.Host) {
+		h.HardwareSerial = s
 	}
 }
 
@@ -279,20 +284,4 @@ func NewUser(t *testing.T, ds fleet.Datastore, name, email string, admin bool) *
 	require.NotZero(t, u.ID)
 
 	return u
-}
-
-func NewScheduledQuery(t *testing.T, ds fleet.Datastore, pid, qid, interval uint, snapshot, removed bool, name string) *fleet.ScheduledQuery {
-	sq, err := ds.NewScheduledQuery(context.Background(), &fleet.ScheduledQuery{
-		Name:     name,
-		PackID:   pid,
-		QueryID:  qid,
-		Interval: interval,
-		Snapshot: &snapshot,
-		Removed:  &removed,
-		Platform: ptr.String("darwin"),
-	})
-	require.NoError(t, err)
-	require.NotZero(t, sq.ID)
-
-	return sq
 }

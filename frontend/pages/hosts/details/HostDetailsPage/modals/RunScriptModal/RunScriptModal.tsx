@@ -1,68 +1,84 @@
 import React, { useCallback, useContext, useMemo } from "react";
-
-import { AppContext } from "context/app";
-import { NotificationContext } from "context/notification";
-
-import { getErrorReason } from "interfaces/errors";
-import { IHost } from "interfaces/host";
-import { IHostScript } from "interfaces/script";
-import { IUser } from "interfaces/user";
-
-import scriptsAPI, { IHostScriptsResponse } from "services/entities/scripts";
+import { browserHistory } from "react-router";
 
 import Button from "components/buttons/Button";
+import CustomLink from "components/CustomLink";
 import DataError from "components/DataError/DataError";
-import EmptyTable from "components/EmptyTable";
+import EmptyState from "components/EmptyState";
 import Modal from "components/Modal";
 import Spinner from "components/Spinner/Spinner";
-
 import TableContainer, {
   ITableQueryData,
 } from "components/TableContainer/TableContainer";
+import { AppContext } from "context/app";
+import { isLinuxLike } from "interfaces/platform";
+import { IHostScript } from "interfaces/script";
+import { APP_CONTEXT_NO_TEAM_ID } from "interfaces/team";
+import { IUser } from "interfaces/user";
+import PATHS from "router/paths";
+import { OrderDirection } from "services/entities/common";
+import { IHostScriptsResponse } from "services/entities/scripts";
+import permissions from "utilities/permissions";
+import { getPathWithQueryParams } from "utilities/url";
 
 import { generateTableColumnConfigs } from "./ScriptsTableConfig";
 
 const baseClass = "run-script-modal";
 
+export const RUN_SCRIPT_PAGE_SIZE = 20;
+
 interface IRunScriptModalProps {
   currentUser: IUser | null;
-  host: IHost;
+  hostTeamId: number | null;
+  hostPlatform?: string;
   onClose: () => void;
-  runScriptRequested: boolean;
-  refetchHostScripts: () => void;
   page: number;
   setPage: React.Dispatch<React.SetStateAction<number>>;
+  sortDirection: OrderDirection;
+  setSortDirection: React.Dispatch<React.SetStateAction<OrderDirection>>;
   hostScriptResponse?: IHostScriptsResponse;
-  isFetching: boolean;
-  isLoading: boolean;
+  isFetchingHostScripts: boolean;
+  isLoadingHostScripts: boolean;
   isError: boolean;
-  setRunScriptRequested: React.Dispatch<React.SetStateAction<boolean>>;
-  onClickViewScript: (scriptId: number, scriptDetails: IHostScript) => void;
+  onClickViewScript: (scriptDetails: IHostScript) => void;
   onClickRunDetails: (scriptExecutionId: string) => void;
+  onClickRun: (script: IHostScript) => void;
+  isRunningScript: boolean;
   isHidden: boolean;
 }
 
 const EmptyComponent = () => <></>;
 
+// Mirrors the extension filter applied server-side when listing a host's scripts.
+const getCompatibleScriptTypes = (platform?: string) => {
+  if (!platform) return undefined;
+  if (platform === "windows") return "PowerShell (.ps1)";
+  if (platform === "darwin" || isLinuxLike(platform)) {
+    return "shell (.sh) and Python (.py)";
+  }
+  return undefined;
+};
+
 const RunScriptModal = ({
   currentUser,
-  host,
+  hostTeamId,
+  hostPlatform,
   onClose,
-  runScriptRequested,
-  refetchHostScripts,
   page,
   setPage,
-  setRunScriptRequested,
+  sortDirection,
+  setSortDirection,
   hostScriptResponse,
-  isFetching,
-  isLoading,
+  isFetchingHostScripts,
+  isLoadingHostScripts,
   isError,
   onClickViewScript,
   onClickRunDetails,
+  onClickRun,
+  isRunningScript,
   isHidden = false,
 }: IRunScriptModalProps) => {
-  const { renderFlash } = useContext(NotificationContext);
-  const { config } = useContext(AppContext);
+  const { config, isPremiumTier } = useContext(AppContext);
 
   const onSelectAction = useCallback(
     async (action: string, script: IHostScript) => {
@@ -73,54 +89,75 @@ const RunScriptModal = ({
           break;
         }
         case "run": {
-          try {
-            setRunScriptRequested(true);
-            await scriptsAPI.runScript({
-              host_id: host.id,
-              script_id: script.script_id,
-            });
-            renderFlash(
-              "success",
-              "Script is running or will run when the host comes online."
-            );
-            refetchHostScripts();
-          } catch (e) {
-            renderFlash("error", getErrorReason(e));
-            setRunScriptRequested(false);
-          }
+          onClickRun(script);
           break;
         }
         default: // do nothing
       }
     },
-    [
-      host.id,
-      onClickRunDetails,
-      refetchHostScripts,
-      renderFlash,
-      setRunScriptRequested,
-    ]
+    [onClickRun, onClickRunDetails]
   );
 
-  const onQueryChange = useCallback(({ pageIndex }: ITableQueryData) => {
-    setPage(pageIndex);
-  }, []);
+  const onQueryChange = useCallback(
+    ({ pageIndex, sortDirection: newSortDirection }: ITableQueryData) => {
+      const direction = newSortDirection === "desc" ? "desc" : "asc";
+      if (direction !== sortDirection) {
+        setSortDirection(direction);
+        setPage(0);
+        return;
+      }
+      setPage(pageIndex);
+    },
+    [sortDirection, setSortDirection, setPage]
+  );
 
   const scriptColumnConfigs = useMemo(
     () =>
       generateTableColumnConfigs(
         currentUser,
-        host.team_id,
-        !!config?.server_settings?.scripts_disabled,
+        hostTeamId,
         onClickViewScript,
         onSelectAction
       ),
-    [currentUser, host.team_id, config, onClickViewScript, onSelectAction]
+    [currentUser, hostTeamId, onClickViewScript, onSelectAction]
   );
 
   if (!config) return null;
 
   const tableData = hostScriptResponse?.scripts;
+
+  // Only admins and maintainers (global or on the host's team) can upload scripts,
+  // so the "Add a script" link is hidden for everyone else (e.g. technicians).
+  const canAddScript =
+    !!currentUser &&
+    (permissions.isGlobalAdmin(currentUser) ||
+      permissions.isGlobalMaintainer(currentUser) ||
+      permissions.isTeamAdmin(currentUser, hostTeamId) ||
+      permissions.isTeamMaintainer(currentUser, hostTeamId));
+
+  const addScriptUrl = getPathWithQueryParams(
+    PATHS.CONTROLS_SCRIPTS,
+    isPremiumTier
+      ? { fleet_id: hostTeamId ?? APP_CONTEXT_NO_TEAM_ID }
+      : undefined
+  );
+
+  const compatibleScriptTypes = getCompatibleScriptTypes(hostPlatform);
+
+  const renderEmptyStateInfo = () => {
+    const addScriptLink = canAddScript ? (
+      <>
+        <CustomLink url={addScriptUrl} text="Add a script" />.
+      </>
+    ) : undefined;
+    if (!compatibleScriptTypes) return addScriptLink;
+    return (
+      <>
+        This host can only run {compatibleScriptTypes} scripts.
+        {addScriptLink && <> {addScriptLink}</>}
+      </>
+    );
+  };
 
   return (
     <Modal
@@ -128,41 +165,64 @@ const RunScriptModal = ({
       onExit={onClose}
       onEnter={onClose}
       className={`${baseClass}`}
-      isLoading={runScriptRequested || isFetching || isLoading}
+      isLoading={isFetchingHostScripts || isLoadingHostScripts}
       isHidden={isHidden}
     >
-      <>
-        <div className={`${baseClass}__modal-content`}>
-          {isLoading && <Spinner />}
-          {!isLoading && isError && <DataError />}
-          {!isLoading && !isError && (!tableData || tableData.length === 0) && (
-            <EmptyTable
-              header="No scripts available for this host"
-              info="Expecting to see scripts? Close this modal and try again."
+      <div className={`${baseClass}__modal-content`}>
+        {isLoadingHostScripts && <Spinner />}
+        {!isLoadingHostScripts && isError && <DataError />}
+        {!isLoadingHostScripts &&
+          !isError &&
+          (!tableData || tableData.length === 0) && (
+            <EmptyState
+              variant="header-list"
+              header={
+                compatibleScriptTypes
+                  ? "No compatible scripts"
+                  : "No scripts available"
+              }
+              info={renderEmptyStateInfo()}
             />
           )}
-          {!isLoading && !isError && tableData && tableData.length > 0 && (
-            <TableContainer
-              resultsTitle=""
-              emptyComponent={EmptyComponent}
-              showMarkAllPages={false}
-              isAllPagesSelected={false}
-              columnConfigs={scriptColumnConfigs}
-              data={tableData}
-              isLoading={runScriptRequested || isFetching}
-              onQueryChange={onQueryChange}
-              disableNextPage={!hostScriptResponse?.meta.has_next_results}
-              pageIndex={page}
-              pageSize={10}
-              disableCount
-              disableTableHeader
-            />
+        {!isLoadingHostScripts &&
+          !isError &&
+          tableData &&
+          tableData.length > 0 && (
+            <div className={`${baseClass}__table`}>
+              <div className={`${baseClass}__table-header`}>
+                <span className={`${baseClass}__table-title`}>Scripts</span>
+                {canAddScript && (
+                  <Button
+                    variant="secondary"
+                    size="small"
+                    icon="plus"
+                    onClick={() => browserHistory.push(addScriptUrl)}
+                  >
+                    Add script
+                  </Button>
+                )}
+              </div>
+              <TableContainer
+                resultsTitle=""
+                emptyComponent={EmptyComponent}
+                showMarkAllPages={false}
+                isAllPagesSelected={false}
+                columnConfigs={scriptColumnConfigs}
+                data={tableData}
+                isLoading={isRunningScript || isFetchingHostScripts}
+                onQueryChange={onQueryChange}
+                disableNextPage={!hostScriptResponse?.meta.has_next_results}
+                pageIndex={page}
+                pageSize={RUN_SCRIPT_PAGE_SIZE}
+                manualSortBy
+                defaultSortHeader="name"
+                defaultSortDirection={sortDirection}
+                disableCount
+                disableTableHeader
+              />
+            </div>
           )}
-        </div>
-        <div className="modal-cta-wrap">
-          <Button onClick={onClose}>Done</Button>
-        </div>
-      </>
+      </div>
     </Modal>
   );
 };

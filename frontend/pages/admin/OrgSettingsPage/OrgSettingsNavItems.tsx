@@ -1,17 +1,16 @@
 import PATHS from "router/paths";
 
 import { ISideNavItem } from "../components/SideNav/SideNav";
-import { IAppConfigFormProps } from "./cards/constants";
 
-import Info from "./cards/Info";
-import WebAddress from "./cards/WebAddress";
-import Sso from "./cards/Sso";
-import Smtp from "./cards/Smtp";
-import GlobalHostStatusWebhook from "./cards/GlobalHostStatusWebhook";
-import Statistics from "./cards/Statistics";
-import FleetDesktop from "./cards/FleetDesktop";
 import Advanced from "./cards/Advanced";
 import Agents from "./cards/Agents";
+import AiAndMcp from "./cards/AiAndMcp";
+import { IAppConfigFormProps } from "./cards/constants";
+import FleetDesktop from "./cards/FleetDesktop";
+import Info from "./cards/Info";
+import Smtp from "./cards/Smtp";
+import Statistics from "./cards/Statistics";
+import WebAddress from "./cards/WebAddress";
 
 const ORG_SETTINGS_NAV_ITEMS: ISideNavItem<IAppConfigFormProps>[] = [
   {
@@ -27,13 +26,7 @@ const ORG_SETTINGS_NAV_ITEMS: ISideNavItem<IAppConfigFormProps>[] = [
     Card: WebAddress,
   },
   {
-    title: "Single sign-on options",
-    urlSection: "sso",
-    path: PATHS.ADMIN_ORGANIZATION_SSO,
-    Card: Sso,
-  },
-  {
-    title: "SMTP options",
+    title: "Mail (SMTP)",
     urlSection: "smtp",
     path: PATHS.ADMIN_ORGANIZATION_SMTP,
     Card: Smtp,
@@ -43,12 +36,6 @@ const ORG_SETTINGS_NAV_ITEMS: ISideNavItem<IAppConfigFormProps>[] = [
     urlSection: "agents",
     path: PATHS.ADMIN_ORGANIZATION_AGENTS,
     Card: Agents,
-  },
-  {
-    title: "Host status webhook",
-    urlSection: "host-status-webhook",
-    path: PATHS.ADMIN_ORGANIZATION_HOST_STATUS_WEBHOOK,
-    Card: GlobalHostStatusWebhook,
   },
   {
     title: "Usage statistics",
@@ -64,7 +51,13 @@ const ORG_SETTINGS_NAV_ITEMS: ISideNavItem<IAppConfigFormProps>[] = [
     Card: FleetDesktop,
   },
   {
-    title: "Advanced options",
+    title: "AI and MCP",
+    urlSection: "ai-and-mcp",
+    path: PATHS.ADMIN_ORGANIZATION_AI_AND_MCP,
+    Card: AiAndMcp,
+  },
+  {
+    title: "Advanced",
     urlSection: "advanced",
     path: PATHS.ADMIN_ORGANIZATION_ADVANCED,
     Card: Advanced,

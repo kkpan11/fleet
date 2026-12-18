@@ -13,7 +13,7 @@ import (
 	"github.com/fleetdm/fleet/v4/server/vulnerabilities/io"
 	"github.com/fleetdm/fleet/v4/server/vulnerabilities/msrc"
 	"github.com/fleetdm/fleet/v4/server/vulnerabilities/msrc/parsed"
-	"github.com/google/go-github/v37/github"
+	"github.com/google/go-github/v93/github"
 )
 
 func panicif(err error) {
@@ -21,6 +21,8 @@ func panicif(err error) {
 		panic(err)
 	}
 }
+
+const cleanEnvVar = "MSRC_CLEAN"
 
 func main() {
 	wd, err := os.Getwd()
@@ -39,17 +41,20 @@ func main() {
 	ctx := context.Background()
 
 	githubHttp := fleethttp.NewGithubClient()
-	ghAPI := io.NewGitHubClient(githubHttp, github.NewClient(githubHttp).Repositories, wd)
+	ghClient, err := github.NewClient(github.WithHTTPClient(githubHttp))
+	if err != nil {
+		panic(err)
+	}
+	ghAPI := io.NewGitHubClient(githubHttp, ghClient.Repositories, wd)
 
-	msrcHttp := fleethttp.NewClient() // don't reuse the GitHub client as it has an OAuth token baked in
+	msrcHttp := fleethttp.NewClient(fleethttp.WithNoTimeout())
 	msrcAPI := msrc.NewMSRCClient(msrcHttp, inPath, msrc.MSRCBaseURL)
 
 	fmt.Println("Downloading existing MSRC bulletins...")
 	eBulletins, err := ghAPI.MSRCBulletins(ctx)
 	panicif(err)
-
 	var bulletins []*parsed.SecurityBulletin
-	if len(eBulletins) == 0 {
+	if len(eBulletins) == 0 || os.Getenv(cleanEnvVar) != "false" {
 		fmt.Println("None found, backfilling...")
 		bulletins, err = backfill(now.Month(), now.Year(), msrcAPI)
 		panicif(err)
@@ -70,11 +75,11 @@ func main() {
 
 // windowsBulletinGracePeriod returns whether we are within the grace period for a MSRC monthly feed to exist.
 //
-// E.g. September 2024 bulletin was released on the 2nd, thus we add some grace period (5 days)
-// for Microsoft to publish the current month bulletin.
+// MSRC monthly feeds are typically published early in the month, but the exact date varies.
+// We use a 15-day grace period to account for this variability.
 func windowsBulletinGracePeriod(month time.Month, year int) bool {
 	now := time.Now()
-	return month == now.Month() && year == now.Year() && now.Day() <= 5
+	return month == now.Month() && year == now.Year() && now.Day() <= 15
 }
 
 func update(

@@ -1,6 +1,6 @@
-name: No team
+name: Unassigned
 controls:
-  macos_setup:
+  setup_experience:
     software:
       - package_path: lib/no_such_software.yml
 policies:
@@ -8,3 +8,4 @@ software:
   packages:
     - path: lib/software_ruby.yml
     - path: lib/software_other.yml
+      self_service: true

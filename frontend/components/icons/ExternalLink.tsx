@@ -1,28 +1,61 @@
 import React from "react";
+
 import { COLORS, Colors } from "styles/var/colors";
 import { ICON_SIZES, IconSizes } from "styles/var/icon_sizes";
 
+/** Classes used for <CustomLink/> :hover styling of icon */
+const baseClass = "external-link-icon";
 interface IExternalLinkProps {
-  size: IconSizes;
-  color: Colors;
+  color?: Colors;
+  size?: IconSizes;
 }
 
 const ExternalLink = ({
-  size = "small",
-  color = "core-fleet-blue",
+  color = "ui-fleet-black-75",
+  size = "medium",
 }: IExternalLinkProps) => {
+  // Small is separately drawn at 12px with a 1px stroke to match 12px text;
+  // scaling the 16px artwork down would make it too heavy.
+  if (size === "small") {
+    return (
+      <svg
+        className={`${baseClass} ${baseClass}--small`}
+        width="12"
+        height="12"
+        viewBox="0 0 12 12"
+        fill="none"
+        stroke={COLORS[color]}
+        strokeWidth="1"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        xmlns="http://www.w3.org/2000/svg"
+      >
+        <rect x="1.5" y="1.5" width="9" height="9" rx="1.5" />
+        {/* Inline fill beats the shared `.external-link-icon path` hover fill. */}
+        <path d="M4.5 7.5L7.5 4.5M5.5 4.5H7.5V6.5" style={{ fill: "none" }} />
+      </svg>
+    );
+  }
+
   return (
     <svg
+      className={baseClass}
       width={ICON_SIZES[size]}
       height={ICON_SIZES[size]}
+      viewBox="0 0 16 16"
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
-      viewBox="0 0 16 16"
     >
       <path
+        className={`${baseClass}__arrow`}
+        d="M9.741 5.509C10.155 5.509 10.491 5.845 10.491 6.259V8.967C10.491 9.381 10.155 9.716 9.741 9.717C9.327 9.717 8.991 9.381 8.991 8.967V8.069L6.789 10.271C6.496 10.564 6.021 10.564 5.729 10.271C5.436 9.979 5.436 9.504 5.729 9.211L7.931 7.009H7.032C6.618 7.009 6.282 6.673 6.282 6.259C6.282 5.845 6.618 5.509 7.032 5.509H9.741Z"
+        fill={COLORS[color]}
+      />
+      <path
+        className={`${baseClass}__outline`}
         fillRule="evenodd"
         clipRule="evenodd"
-        d="M7.33 1.993c.593 0 1.073.473 1.073 1.057 0 .57-.457 1.035-1.029 1.057h-5.23v9.778h9.905v-5.12c0-.57.457-1.035 1.029-1.058h.043c.577 0 1.048.45 1.07 1.015l.001.042v6.178c0 .57-.456 1.035-1.028 1.057L13.12 16H1.07c-.577 0-1.048-.45-1.07-1.015L0 3.05c0-.57.457-1.034 1.029-1.056l.043-.001H7.33ZM14.929 0c.578 0 1.048.45 1.071 1.015L16 5.523c0 .584-.48 1.058-1.072 1.058-.577 0-1.048-.45-1.07-1.015l-.001-.043-.001-1.777-5.854 5.848a1.082 1.082 0 0 1-1.515.009 1.048 1.048 0 0 1-.043-1.46l.033-.036 6-5.992h-2.105c-.577 0-1.048-.45-1.07-1.015L9.3 1.058C9.3.488 9.757.023 10.329 0L14.93 0Z"
+        d="M11.25 2.5C12.492 2.5 13.5 3.508 13.5 4.75V11.25C13.5 12.492 12.492 13.5 11.25 13.5H4.75C3.508 13.5 2.5 12.492 2.5 11.25V4.75C2.5 3.508 3.508 2.5 4.75 2.5H11.25ZM4.75 4C4.336 4 4 4.336 4 4.75V11.25C4 11.664 4.336 12 4.75 12H11.25C11.664 12 12 11.664 12 11.25V4.75C12 4.336 11.664 4 11.25 4H4.75Z"
         fill={COLORS[color]}
       />
     </svg>

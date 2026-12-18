@@ -8,15 +8,16 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/fleetdm/fleet/v4/pkg/removednames"
 	"github.com/fleetdm/fleet/v4/server/contexts/ctxerr"
 	"github.com/fleetdm/fleet/v4/server/fleet"
+	"github.com/fleetdm/fleet/v4/server/platform/endpointer"
+	platform_http "github.com/fleetdm/fleet/v4/server/platform/http"
 	"github.com/fleetdm/fleet/v4/server/ptr"
-	"github.com/fleetdm/fleet/v4/server/service/middleware/endpoint_utils"
-	"github.com/gorilla/mux"
 )
 
 func encodeResponse(ctx context.Context, w http.ResponseWriter, response interface{}) error {
-	return endpoint_utils.EncodeCommonResponse(ctx, w, response, jsonMarshal)
+	return endpointer.EncodeCommonResponse(ctx, w, response, jsonMarshal, FleetErrorEncoder)
 }
 
 func jsonMarshal(w http.ResponseWriter, response interface{}) error {
@@ -26,10 +27,9 @@ func jsonMarshal(w http.ResponseWriter, response interface{}) error {
 }
 
 func uint32FromRequest(r *http.Request, name string) (uint32, error) {
-	vars := mux.Vars(r)
-	s, ok := vars[name]
+	s, ok := platform_http.PathVar(r, name)
 	if !ok {
-		return 0, endpoint_utils.ErrBadRoute
+		return 0, endpointer.ErrBadRoute
 	}
 	u, err := strconv.ParseUint(s, 10, 32)
 	if err != nil {
@@ -126,7 +126,7 @@ func hostListOptionsFromRequest(r *http.Request) (fleet.HostListOptions, error) 
 
 	status := r.URL.Query().Get("status")
 	switch fleet.HostStatus(status) {
-	case fleet.StatusNew, fleet.StatusOnline, fleet.StatusOffline, fleet.StatusMIA, fleet.StatusMissing:
+	case fleet.StatusNew, fleet.StatusOnline, fleet.StatusOffline, fleet.StatusMIA, fleet.StatusMissing, fleet.StatusEnrolled:
 		hopt.StatusFilter = fleet.HostStatus(status)
 	case "":
 		// No error when unset
@@ -140,11 +140,10 @@ func hostListOptionsFromRequest(r *http.Request) (fleet.HostListOptions, error) 
 		hopt.AdditionalFilters = strings.Split(additionalInfoFiltersString, ",")
 	}
 
-	teamID := r.URL.Query().Get("team_id")
-	if teamID != "" {
+	if teamID := r.URL.Query().Get("fleet_id"); teamID != "" {
 		id, err := strconv.ParseUint(teamID, 10, 32)
 		if err != nil {
-			return hopt, ctxerr.Wrap(r.Context(), badRequest(fmt.Sprintf("Invalid team_id: %s", teamID)))
+			return hopt, ctxerr.Wrap(r.Context(), badRequest(fmt.Sprintf("Invalid fleet_id: %s", teamID)))
 		}
 		tid := uint(id)
 		hopt.TeamFilter = &tid
@@ -189,14 +188,10 @@ func hostListOptionsFromRequest(r *http.Request) (fleet.HostListOptions, error) 
 		hopt.PolicyResponseFilter = v
 	}
 
-	softwareID := r.URL.Query().Get("software_id")
-	if softwareID != "" {
-		id, err := strconv.ParseUint(softwareID, 10, 64)
-		if err != nil {
-			return hopt, ctxerr.Wrap(r.Context(), badRequest(fmt.Sprintf("Invalid software_id: %s", softwareID)))
+	if r.URL.Query().Has("software_id") {
+		if removedEntry, ok := removednames.Find(removednames.KindQueryParam, "software_id", ""); ok {
+			return hopt, ctxerr.Wrap(r.Context(), fleet.NewInvalidArgumentError("software_id", removedEntry.Message()))
 		}
-		sid := uint(id)
-		hopt.SoftwareIDFilter = &sid
 	}
 
 	softwareVersionID := r.URL.Query().Get("software_version_id")
@@ -219,6 +214,56 @@ func hostListOptionsFromRequest(r *http.Request) (fleet.HostListOptions, error) 
 		hopt.SoftwareTitleIDFilter = &sid
 	}
 
+	q := r.URL.Query()
+	softwareInstallerID := q.Get("software_installer_id")
+	softwarePackageID := q.Get("software_package_id")
+	// Both keys present is a conflict even when one value is empty, so an
+	// explicit `software_installer_id=X&software_package_id=` still returns
+	// 400 instead of silently falling through to the legacy path.
+	if q.Has("software_installer_id") && q.Has("software_package_id") {
+		return hopt, ctxerr.Wrap(r.Context(), badRequest(
+			"Conflicting parameters: cannot specify both `software_installer_id` (deprecated) and `software_package_id` in the same request"))
+	}
+	if softwareInstallerID != "" {
+		logDeprecatedQueryParam(r.Context(), "software_installer_id", "software_package_id")
+	}
+	rawPackageID := softwarePackageID
+	paramName := "software_package_id"
+	if rawPackageID == "" && softwareInstallerID != "" {
+		rawPackageID = softwareInstallerID
+		paramName = "software_installer_id"
+	}
+	if rawPackageID != "" {
+		id, err := strconv.ParseUint(rawPackageID, 10, 32)
+		if err != nil {
+			return hopt, ctxerr.Wrap(r.Context(), badRequest(fmt.Sprintf("Invalid %s: %s", paramName, rawPackageID)))
+		}
+		if hopt.SoftwareTitleIDFilter == nil {
+			return hopt, ctxerr.Wrap(r.Context(), badRequest(
+				fmt.Sprintf("Missing software_title_id (it must be present when %s is specified)", paramName)))
+		}
+		sid := uint(id)
+		hopt.SoftwareInstallerIDFilter = &sid
+	}
+
+	appStoreAppVersionID := r.URL.Query().Get("app_store_app_version_id")
+	if appStoreAppVersionID != "" {
+		id, err := strconv.ParseUint(appStoreAppVersionID, 10, 32)
+		if err != nil {
+			return hopt, ctxerr.Wrap(r.Context(), badRequest(fmt.Sprintf("Invalid app_store_app_version_id: %s", appStoreAppVersionID)))
+		}
+		if hopt.SoftwareTitleIDFilter == nil {
+			return hopt, ctxerr.Wrap(r.Context(), badRequest(
+				"Missing software_title_id (it must be present when app_store_app_version_id is specified)"))
+		}
+		if hopt.SoftwareInstallerIDFilter != nil {
+			return hopt, ctxerr.Wrap(r.Context(), badRequest(
+				"software_installer_id and app_store_app_version_id are mutually exclusive"))
+		}
+		sid := uint(id)
+		hopt.AppStoreAppVersionIDFilter = &sid
+	}
+
 	softwareStatus := fleet.SoftwareInstallerStatus(strings.ToLower(r.URL.Query().Get("software_status")))
 	if softwareStatus != "" {
 		if !softwareStatus.IsValid() {
@@ -236,7 +281,7 @@ func hostListOptionsFromRequest(r *http.Request) (fleet.HostListOptions, error) 
 		if hopt.TeamFilter == nil {
 			return hopt, ctxerr.Wrap(
 				r.Context(), badRequest(
-					"Missing team_id (it must be present when software_status is specified)",
+					"Missing fleet_id (it must be present when software_status is specified)",
 				),
 			)
 		}
@@ -324,12 +369,33 @@ func hostListOptionsFromRequest(r *http.Request) (fleet.HostListOptions, error) 
 		}
 		hopt.DisableIssues = boolVal
 	}
-	if hopt.DisableIssues && r.URL.Query().Get("order_key") == "issues" {
-		return hopt, ctxerr.Wrap(
-			r.Context(), badRequest(
-				"Invalid order_key (issues cannot be ordered when they are disabled)",
-			),
-		)
+	if hopt.DisableIssues {
+		switch {
+		case r.URL.Query().Get("order_key") == "issues":
+			return hopt, ctxerr.Wrap(
+				r.Context(), badRequest(
+					"Invalid order_key (issues cannot be ordered when they are disabled)",
+				),
+			)
+		case r.URL.Query().Get("order_key") == "failing_policies_count":
+			return hopt, ctxerr.Wrap(
+				r.Context(), badRequest(
+					"Invalid order_key (failing_policies_count cannot be ordered when they are disabled)",
+				),
+			)
+		case r.URL.Query().Get("order_key") == "critical_vulnerabilities_count":
+			return hopt, ctxerr.Wrap(
+				r.Context(), badRequest(
+					"Invalid order_key (critical_vulnerabilities_count cannot be ordered when they are disabled)",
+				),
+			)
+		case r.URL.Query().Get("order_key") == "total_issues_count":
+			return hopt, ctxerr.Wrap(
+				r.Context(), badRequest(
+					"Invalid order_key (total_issues_count cannot be ordered when they are disabled)",
+				),
+			)
+		}
 	}
 
 	deviceMapping := r.URL.Query().Get("device_mapping")
@@ -339,6 +405,14 @@ func hostListOptionsFromRequest(r *http.Request) (fleet.HostListOptions, error) 
 			return hopt, ctxerr.Wrap(r.Context(), badRequest(fmt.Sprintf("Invalid device_mapping: %s", deviceMapping)))
 		}
 		hopt.DeviceMapping = boolVal
+	}
+
+	if !hopt.DeviceMapping && r.URL.Query().Get("order_key") == "device_mapping" {
+		return hopt, ctxerr.Wrap(
+			r.Context(), badRequest(
+				"Invalid order_key (device_mapping cannot be ordered when they are disabled)",
+			),
+		)
 	}
 
 	mdmID := r.URL.Query().Get("mdm_id")
@@ -357,8 +431,9 @@ func hostListOptionsFromRequest(r *http.Request) (fleet.HostListOptions, error) 
 
 	enrollmentStatus := r.URL.Query().Get("mdm_enrollment_status")
 	switch fleet.MDMEnrollStatus(enrollmentStatus) {
-	case fleet.MDMEnrollStatusManual, fleet.MDMEnrollStatusAutomatic,
-		fleet.MDMEnrollStatusPending, fleet.MDMEnrollStatusUnenrolled, fleet.MDMEnrollStatusEnrolled:
+	case fleet.MDMEnrollStatusManual, fleet.MDMEnrollStatusAutomatic, fleet.MDMEnrollStatusPersonal,
+		fleet.MDMEnrollStatusManualPersonal, fleet.MDMEnrollStatusPending, fleet.MDMEnrollStatusUnenrolled,
+		fleet.MDMEnrollStatusEnrolled:
 		hopt.MDMEnrollmentStatusFilter = fleet.MDMEnrollStatus(enrollmentStatus)
 	case "":
 		// No error when unset
@@ -373,7 +448,12 @@ func hostListOptionsFromRequest(r *http.Request) (fleet.HostListOptions, error) 
 		hopt.ConnectedToFleetFilter = ptr.Bool(true)
 	}
 
-	macOSSettingsStatus := r.URL.Query().Get("macos_settings")
+	if r.URL.Query().Has("macos_settings") {
+		if removedEntry, ok := removednames.Find(removednames.KindQueryParam, "macos_settings", ""); ok {
+			return hopt, ctxerr.Wrap(r.Context(), fleet.NewInvalidArgumentError("macos_settings", removedEntry.Message()))
+		}
+	}
+	macOSSettingsStatus := r.URL.Query().Get("apple_settings")
 	switch fleet.OSSettingsStatus(macOSSettingsStatus) {
 	case fleet.OSSettingsFailed, fleet.OSSettingsPending, fleet.OSSettingsVerifying, fleet.OSSettingsVerified:
 		hopt.MacOSSettingsFilter = fleet.OSSettingsStatus(macOSSettingsStatus)
@@ -381,7 +461,7 @@ func hostListOptionsFromRequest(r *http.Request) (fleet.HostListOptions, error) 
 		// No error when unset
 	default:
 		return hopt, ctxerr.Wrap(
-			r.Context(), badRequest(fmt.Sprintf("Invalid macos_settings: %s", macOSSettingsStatus)),
+			r.Context(), badRequest(fmt.Sprintf("Invalid apple_settings: %s", macOSSettingsStatus)),
 		)
 	}
 
@@ -435,7 +515,12 @@ func hostListOptionsFromRequest(r *http.Request) (fleet.HostListOptions, error) 
 		)
 	}
 
-	mdmBootstrapPackageStatus := r.URL.Query().Get("bootstrap_package")
+	if r.URL.Query().Has("bootstrap_package") {
+		if removedEntry, ok := removednames.Find(removednames.KindQueryParam, "bootstrap_package", ""); ok {
+			return hopt, ctxerr.Wrap(r.Context(), fleet.NewInvalidArgumentError("bootstrap_package", removedEntry.Message()))
+		}
+	}
+	mdmBootstrapPackageStatus := r.URL.Query().Get("macos_bootstrap_package")
 	switch fleet.MDMBootstrapPackageStatus(mdmBootstrapPackageStatus) {
 	case fleet.MDMBootstrapPackageFailed, fleet.MDMBootstrapPackagePending, fleet.MDMBootstrapPackageInstalled:
 		bpf := fleet.MDMBootstrapPackageStatus(mdmBootstrapPackageStatus)
@@ -444,7 +529,7 @@ func hostListOptionsFromRequest(r *http.Request) (fleet.HostListOptions, error) 
 		// No error when unset
 	default:
 		return hopt, ctxerr.Wrap(
-			r.Context(), badRequest(fmt.Sprintf("Invalid bootstrap_package: %s", mdmBootstrapPackageStatus)),
+			r.Context(), badRequest(fmt.Sprintf("Invalid macos_bootstrap_package: %s", mdmBootstrapPackageStatus)),
 		)
 	}
 
@@ -492,6 +577,21 @@ func hostListOptionsFromRequest(r *http.Request) (fleet.HostListOptions, error) 
 		}
 		hopt.LowDiskSpaceFilter = &v
 	}
+
+	batchScriptExecutionID := r.URL.Query().Get("script_batch_execution_id")
+	if batchScriptExecutionID != "" {
+		hopt.BatchScriptExecutionIDFilter = &batchScriptExecutionID
+		batchScriptExecutionStatus := r.URL.Query().Get("script_batch_execution_status")
+		if batchScriptExecutionStatus != "" {
+			if fleet.BatchScriptExecutionStatus(batchScriptExecutionStatus).IsValid() {
+				bsef := fleet.BatchScriptExecutionStatus(batchScriptExecutionStatus)
+				hopt.BatchScriptExecutionStatusFilter = bsef
+			} else {
+				return hopt, ctxerr.Wrap(r.Context(), badRequest(fmt.Sprintf("Invalid script_batch_execution_status: %s", batchScriptExecutionStatus)))
+			}
+		}
+	}
+
 	populateSoftware := r.URL.Query().Get("populate_software")
 	if populateSoftware == "without_vulnerability_details" {
 		hopt.PopulateSoftware = true
@@ -527,6 +627,17 @@ func hostListOptionsFromRequest(r *http.Request) (fleet.HostListOptions, error) 
 		hopt.PopulateUsers = pu
 	}
 
+	populateEndUsers := r.URL.Query().Get("populate_end_users")
+	if populateEndUsers != "" {
+		peu, err := strconv.ParseBool(populateEndUsers)
+		if err != nil {
+			return hopt, ctxerr.Wrap(
+				r.Context(), badRequest(fmt.Sprintf("Invalid boolean parameter populate_end_users: %s", populateEndUsers)),
+			)
+		}
+		hopt.PopulateEndUsers = peu
+	}
+
 	populateLabels := r.URL.Query().Get("populate_labels")
 	if populateLabels != "" {
 		pl, err := strconv.ParseBool(populateLabels)
@@ -538,22 +649,84 @@ func hostListOptionsFromRequest(r *http.Request) (fleet.HostListOptions, error) 
 		hopt.PopulateLabels = pl
 	}
 
-	// cannot combine software_id, software_version_id, and software_title_id
-	var softwareErrorLabel []string
-	if hopt.SoftwareIDFilter != nil {
-		softwareErrorLabel = append(softwareErrorLabel, "software_id")
+	includeDeviceStatus := r.URL.Query().Get("include_device_status")
+	if includeDeviceStatus != "" {
+		ids, err := strconv.ParseBool(includeDeviceStatus)
+		if err != nil {
+			return hopt, ctxerr.Wrap(
+				r.Context(), badRequest(fmt.Sprintf("Invalid boolean parameter include_device_status: %s", includeDeviceStatus)),
+			)
+		}
+		hopt.IncludeDeviceStatus = ids
 	}
-	if hopt.SoftwareVersionIDFilter != nil {
-		softwareErrorLabel = append(softwareErrorLabel, "software_version_id")
+
+	if hopt.SoftwareVersionIDFilter != nil && hopt.SoftwareTitleIDFilter != nil {
+		return hopt, ctxerr.Wrap(r.Context(), badRequest("Invalid parameters. The combination of software_version_id and software_title_id is not allowed."))
 	}
-	if hopt.SoftwareTitleIDFilter != nil {
-		softwareErrorLabel = append(softwareErrorLabel, "software_title_id")
+
+	depProfileError := r.URL.Query().Get("dep_profile_error")
+	if depProfileError != "" {
+		boolVal, err := strconv.ParseBool(depProfileError)
+		if err != nil {
+			return hopt, ctxerr.Wrap(
+				r.Context(), badRequest(
+					fmt.Sprintf(
+						"Invalid dep_profile_error: %s",
+						depProfileError,
+					),
+				),
+			)
+		}
+		hopt.DEPProfileErrorFilter = &boolVal
 	}
-	if len(softwareErrorLabel) > 1 {
-		return hopt, ctxerr.Wrap(r.Context(), badRequest(fmt.Sprintf("Invalid parameters. The combination of %s is not allowed.", strings.Join(softwareErrorLabel, " and "))))
+
+	depAssignProfileResponse := r.URL.Query().Get("dep_assign_profile_response")
+	if depAssignProfileResponse != "" {
+		switch fleet.DEPAssignProfileResponseStatus(depAssignProfileResponse) {
+		case fleet.DEPAssignProfileResponseSuccess,
+			fleet.DEPAssignProfileResponseFailed,
+			fleet.DEPAssignProfileResponseThrottled,
+			fleet.DEPAssignProfileResponseNotAccessible:
+			resp := fleet.DEPAssignProfileResponseStatus(depAssignProfileResponse)
+			hopt.DEPAssignProfileResponseFilter = &resp
+		default:
+			return hopt, ctxerr.Wrap(
+				r.Context(), badRequest(
+					fmt.Sprintf(
+						"Invalid dep_assign_profile_response: %s. Valid options are '%s', '%s', '%s', or '%s'.",
+						depAssignProfileResponse,
+						fleet.DEPAssignProfileResponseSuccess,
+						fleet.DEPAssignProfileResponseFailed,
+						fleet.DEPAssignProfileResponseThrottled,
+						fleet.DEPAssignProfileResponseNotAccessible,
+					),
+				),
+			)
+		}
 	}
 
 	return hopt, nil
+}
+
+func labelListOptionsFromRequest(r *http.Request) (fleet.ListOptions, error) {
+	opt, err := listOptionsFromRequest(r)
+	if err != nil {
+		return fleet.ListOptions{}, err
+	}
+
+	includeHostCountsStr := r.URL.Query().Get("include_host_counts")
+	if includeHostCountsStr != "" && opt.OrderKey == "host_count" {
+		includeHostCounts, parseErr := strconv.ParseBool(includeHostCountsStr)
+		if parseErr == nil && !includeHostCounts {
+			return fleet.ListOptions{}, ctxerr.Wrap(
+				r.Context(), badRequest(
+					"Invalid order_key (host_count cannot be ordered when they are disabled)",
+				),
+			)
+		}
+	}
+
+	return opt, nil
 }
 
 func carveListOptionsFromRequest(r *http.Request) (fleet.CarveListOptions, error) {
@@ -588,19 +761,14 @@ func userListOptionsFromRequest(r *http.Request) (fleet.UserListOptions, error) 
 	}
 
 	userOpts := fleet.UserListOptions{ListOptions: opt}
-
-	if tid := r.URL.Query().Get("team_id"); tid != "" {
+	if tid := r.URL.Query().Get("fleet_id"); tid != "" {
 		teamID, err := strconv.ParseUint(tid, 10, 64)
 		if err != nil {
-			return userOpts, ctxerr.Wrap(r.Context(), badRequest(fmt.Sprintf("Invalid team_id: %s", tid)))
+			return userOpts, ctxerr.Wrap(r.Context(), badRequest(fmt.Sprintf("Invalid fleet_id: %s", tid)))
 		}
 		// GitHub CodeQL flags this as: Incorrect conversion between integer types. Previously waived: https://github.com/fleetdm/fleet/security/code-scanning/516
 		userOpts.TeamID = uint(teamID)
 	}
 
 	return userOpts, nil
-}
-
-type getGenericSpecRequest struct {
-	Name string `url:"name"`
 }

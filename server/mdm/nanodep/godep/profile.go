@@ -11,7 +11,7 @@ import (
 // See https://developer.apple.com/documentation/devicemanagement/profile
 type Profile struct {
 	ProfileName  string `json:"profile_name"`
-	URL          string `json:"url"`
+	URL          string `json:"url,omitempty"`
 	AllowPairing bool   `json:"allow_pairing,omitempty"`
 	IsSupervised bool   `json:"is_supervised,omitempty"`
 	IsMultiUser  bool   `json:"is_multi_user,omitempty"`
@@ -44,6 +44,9 @@ type Profile struct {
 type ProfileResponse struct {
 	ProfileUUID string            `json:"profile_uuid"`
 	Devices     map[string]string `json:"devices"`
+	// RetryAfterSeconds is set by Apple (protocol version 10 and later) when at least one device is
+	// THROTTLED: the minimum wait before retrying those devices.
+	RetryAfterSeconds int `json:"retry_after_seconds,omitempty"`
 }
 
 // AssignProfiles uses the Apple "Assign a profile to a list of devices" API

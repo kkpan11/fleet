@@ -1,6 +1,6 @@
 # Deploying SentinelOne with Fleet
 
-![Fleet and SentinelOne](../website/assets/images/articles/installing-sentinel-one-with-fleet-1600x900.png)
+![Fleet and SentinelOne](../website/assets/images/articles/installing-sentinel-one-with-fleet-1600x900@2x.png)
 
 SentinelOne is a cybersecurity platform that provides endpoint protection, detection, and response capabilities to organizations. It uses artificial intelligence and machine learning to detect and prevent various types of cyber threats, including malware, ransomware, and zero-day exploits. It's a common toolset deployed by system admins through Fleet. This guide covers off deployment through macOS and Windows.
 
@@ -8,7 +8,7 @@ SentinelOne is a cybersecurity platform that provides endpoint protection, detec
 
 ### Upload .mobileconfigs to Fleet
 
-SentinelOne requires 5 separate mobileconfig files in order to properly function on macOS. Each of these serves an important operational function. These 5 profiles are available to download on my GitHub repo [here](https://github.com/harrisonravazzolo/Bluth-Company-GitOps/tree/main/lib/macos/SentinelOne). Let's quickly run through each one and highlight what it's actually doing on your endpoints.
+SentinelOne requires [5 separate mobileconfig files](https://github.com/harrisonravazzolo/Bluth-Company-GitOps/tree/main/lib/macos/SentinelOne) in order to properly function on macOS. Each of these serves an important operational function. Let's quickly run through each one and highlight what it's actually doing on your endpoints.
 
 > It's possible these profiles can be combined into one payload, but we've kept them separate here for troubleshooting purposes.
 
@@ -26,7 +26,7 @@ SentinelOne requires 5 separate mobileconfig files in order to properly function
 
 From the SentinelOne admin console, navigate to the **Sentinels** tab on the left side pane and select **Packages**. Find the latest installer for macOS and your matching host architecture and click the icon to **Download**. 
 
-From the **Software** tab in Fleet, **Add software** > **Custom package**. Upload the installer from the previous step. Select **Automatic install** or **Self-service** if those options apply to your environment. 
+From the **Software** tab in Fleet, **Add software** > **Custom package**. Upload the installer from the previous step. Turn on **Deploy** to install automatically, or turn on **Self service**, if those options apply to your environment. 
 
 >Working with different hardware architectures? Use labels to scope installs based on hardware.
  
@@ -36,11 +36,11 @@ For admins that are leveraging the macOS Setup Experience in Fleet, we recommend
 
 ## Windows
 
-SentinelOne offers admins both an .exe and .msi installer, and Fleet recommends leveraging the .msi to deploy. These installers are better suited for enterprise environments with features like silent install and richer management capabilities at time of install. Additionally, the **Automatic install** functionality of Fleet is only available when deploying an .msi.
+SentinelOne offers admins both an .exe and .msi installer, and Fleet recommends leveraging the .msi to deploy. These installers are better suited for enterprise environments with features like silent install and richer management capabilities at time of install. Additionally, Fleet's **Deploy** option (automatic install) is only available when deploying an .msi.
 
 ### Installer + script
 
-After downloading the latest SentinelOne installer from your admin console, and retrieving your site token, from the **Software** tab in Fleet, **Add software** > **Custom package**. Upload the installer from the previous step. Select **Automatic install** or **Self-service** if those options apply to your environment. 
+After downloading the latest SentinelOne installer from your admin console, and retrieving your site token, from the **Software** tab in Fleet, **Add software** > **Custom package**. Upload the installer from the previous step. Turn on **Deploy** to install automatically, or turn on **Self service**, if those options apply to your environment. 
 
 SentinelOne needs to be passed the site token at time of install, we can achieve this with an **Install Script**. Copy and paste this code snippet in Fleet and replace the variable with your unique value.
 
@@ -75,7 +75,7 @@ With support for both .rpm and .deb, deployment on Linux is straightforward.
 
 As in previous steps, find the latest installer for your Linux distro and **Download**.
 
-From the **Software** tab in Fleet, **Add software** > **Custom package**. Upload the installer from the previous step. Select **Automatic install** or **Self-service** if those options apply to your environment.
+From the **Software** tab in Fleet, **Add software** > **Custom package**. Upload the installer from the previous step. Turn on **Deploy** to install automatically, or turn on **Self service**, if those options apply to your environment.
 
 ### Post-install script
 
@@ -110,4 +110,4 @@ Want to learn more? Reach out directly to me or the [team at Fleet](https://flee
 <meta name="category" value="guides">
 <meta name="publishedOn" value="2025-04-15">
 <meta name="description" value="Deploying SentinelOne with Fleet">
-<meta name="articleImageUrl" value="../website/assets/images/articles/installing-sentinel-one-with-fleet-1600x900.png">
+<meta name="articleImageUrl" value="../website/assets/images/articles/installing-sentinel-one-with-fleet-1600x900@2x.png">

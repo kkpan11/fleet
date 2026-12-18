@@ -1,4 +1,5 @@
 import PropTypes from "prop-types";
+
 import { IHost } from "./host";
 
 export default PropTypes.shape({
@@ -12,6 +13,7 @@ export default PropTypes.shape({
 });
 
 export interface ICampaignError {
+  host_id: number;
   host_display_name: string;
   osquery_version: string;
   error: string;
@@ -65,7 +67,7 @@ export interface ICampaign {
   serverHostCounts: IServerHostCounts; // Differs from `uiHostCounts` in that the fields of this object are tracked and reported by the server via "status"-type websocket messages
 
   id: number;
-  query_id: number;
+  report_id: number;
   updated_at: string;
   user_id: number;
 }

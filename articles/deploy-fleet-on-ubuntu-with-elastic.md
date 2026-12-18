@@ -6,7 +6,7 @@
 
 _Today we wanted to feature [Josh](https://defensivedepth.com/), a member of our community. His work was sponsored by [Internews](https://internews.org/). If you are interested in contributing to the Fleet blog, feel free to [contact us](https://fleetdm.com/company/contact) or reach out to [@jdstrong](https://osquery.slack.com/team/U04MTPBAHQS) on the osquery slack._ 
 
-This guide provides a detailed walkthrough for setting up a small production environment of Fleet alongside Elastic components (Elasticsearch, Kibana, Filebeat). The setup integrates Filebeat to collect scheduled query results from Fleet and feed them into Elasticsearch, while Kibana will be utilized for data visualization and the creation of detections. Additionally, Nginx will serve as a reverse proxy for the Kibana and Fleet web interfaces and will segregate the web administration and agent data+control planes of Fleet for more fine-grained access control.
+This guide provides a detailed walkthrough for setting up a small production environment of Fleet alongside Elastic components (Elasticsearch, Kibana, Filebeat). The setup integrates Filebeat to collect scheduled report results from Fleet and feed them into Elasticsearch, while Kibana will be utilized for data visualization and the creation of detections. Additionally, Nginx will serve as a reverse proxy for the Kibana and Fleet web interfaces and will segregate the web administration and agent data+control planes of Fleet for more fine-grained access control.
 
 The installation and configuration will begin with the Elastic stack components, followed by Fleet and its dependencies. For this guide, they will all be installed on a single server; however, for larger deployments or requirements of higher availability and scalability, a more distributed approach across multiple servers and geographical regions is recommended.
 
@@ -102,7 +102,7 @@ server {
 server {
 	listen 443 ssl;
 
-	location ~* ^/api/(osquery|fleet/orbit/(config|ping)|v1/osquery) {
+	location ~* ^/api/(osquery|v1/osquery|fleet/orbit/|fleet/device/|latest/fleet/device/) {
     	proxy_pass https://localhost:4443;
 	}
 }
@@ -230,7 +230,7 @@ exit
 
 ## Install & configure Redis
 
-Redis is used for the Live Query functionality. Let's get it installed.
+Redis is used for the live report functionality. Let's get it installed.
 
 ```sh
 sudo apt-get install redis-server -y
@@ -241,7 +241,8 @@ sudo apt-get install redis-server -y
 Finally, the linchpin - Fleet. Let's download the latest version. You can find the latest version here: https://github.com/fleetdm/fleet/releases/latest - make sure you download the main Fleet package and not `fleetctl` at this time.
 
 ```sh
-wget https://github.com/fleetdm/fleet/releases/download/fleet-$VERSION/fleet_$VERSION_linux.tar.gz
+VERSION=v<version> # Set to the latest release version, including the leading "v"
+wget https://github.com/fleetdm/fleet/releases/download/fleet-${VERSION}/fleet_${VERSION}_linux.tar.gz
 tar -xf fleet_v*_linux.tar.gz # Extract the Fleet binary
 sudo cp fleet_v*_linux/fleet /usr/bin/ # Copy the the Fleet binary to /usr/bin
 fleet version # Sanity check to make sure it runs as expected
@@ -268,7 +269,7 @@ server:
   address: 0.0.0.0:4443
   cert: /etc/letsencrypt/live/fleet.localhost.invalid/fullchain.pem
   key: /etc/letsencrypt/live/fleet.localhost.invalid/privkey.pem
-  websockets_allow_unsafe_origin: true # This is needed for Live Query functionality to work with the nginx reverse proxy we are using
+  websockets_allow_unsafe_origin: true # This is needed for live report functionality to work with the nginx reverse proxy we are using
 ```
 
 Next, let's run the `prepare db` command to complete the necessary database prep.
@@ -307,16 +308,16 @@ Finally, complete the Fleet setup via the web interface at https://fleet.localho
 fleetctl is a utility from Fleet that is used to manage Fleet from the command line. Let's download it and get it logged into our instance of Fleet. You can find the latest version here: https://github.com/fleetdm/fleet/releases/latest
 
 ```sh
-wget https://github.com/fleetdm/fleet/releases/download/fleet-$VERSION/fleetctl_$VERSION_linux.tar.gz
-tar -xf fleetctl_*_linux.tar.gz# Extract the fleetct binary
-sudo cp fleetctl_v*_linux/fleetctl /usr/bin/ # Copy the the fleetctl binary to /usr/bin
+wget https://github.com/fleetdm/fleet/releases/download/fleet-${VERSION}/fleetctl_${VERSION}_linux_amd64.tar.gz
+tar -xf fleetctl_*_linux_amd64.tar.gz # Extract the fleetctl binary
+sudo cp fleetctl_v*_linux_amd64/fleetctl /usr/bin/ # Copy the the fleetctl binary to /usr/bin
 /usr/bin/fleetctl --version # Sanity check to make sure it runs as expected
 ```
 
 Next, we need to configure it to work with our local instance of Fleet and login to it.
 
 ```sh
-fleetctl config set --address https://fleet.localhost.invalid::4443
+fleetctl config set --address https://fleet.localhost.invalid:9443
 fleetctl login
 ```
 
@@ -324,13 +325,13 @@ fleetctl login
 
 Fleet ships with support for Orbit, a wrapper around osquery. Orbit makes configuration of osquery much simpler, offers auto-update functionality of osquery as well as additional tables developed by Fleet. In order to install an Orbit/osquery agent, you will need to generate an installer. 
 
-You can start the process of generating Orbit agent packages from the Fleet interface - click on the  `Add Hosts` button. You can generate the packages anywhere that you have `fleetctl`, including on the server itself. Be sure to install the Docker engine if you need to generate installers for Windows.
+You can start the process of generating Orbit agent packages from the Fleet interface - select **Hosts** > **Add hosts**. You can generate the packages anywhere that you have `fleetctl`, including on the server itself. Be sure to install the Docker engine if you need to generate installers for Windows.
 
-## Load Fleet standard query library
+## Load Fleet's library
 
-Fleet has a library of queries that are useful in many different situations - https://fleetdm.com/docs/using-fleet/standard-query-library
+Fleet has a library of report that are useful in many different situations - https://fleetdm.com/docs/using-fleet/standard-query-library
 
-Let's go ahead and load them - once this is complete, you can find them in the web interface under Queries.
+Let's go ahead and load them - once this is complete, you can find them in the web interface under **Reports** and **Policies**.
 
 ```sh
 git clone https://github.com/fleetdm/fleet.git

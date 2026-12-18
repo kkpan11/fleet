@@ -12,6 +12,7 @@ import (
 	"time"
 
 	eefleetctl "github.com/fleetdm/fleet/v4/ee/fleetctl"
+	"github.com/fleetdm/fleet/v4/orbit/pkg/constant"
 	"github.com/fleetdm/fleet/v4/orbit/pkg/packaging"
 	"github.com/fleetdm/fleet/v4/orbit/pkg/update"
 	"github.com/fleetdm/fleet/v4/pkg/filepath_windows"
@@ -34,6 +35,7 @@ func packageCommand() *cli.Command {
 		Usage:       "Create a fleetd agent",
 		Description: "An easy way to create fully boot-strapped installer packages for Windows, macOS, or Linux",
 		Flags: []cli.Flag{
+			configFlag(),
 			&cli.StringFlag{
 				Name:     "type",
 				Usage:    "Type of package to build",
@@ -41,7 +43,7 @@ func packageCommand() *cli.Command {
 			},
 			&cli.StringFlag{
 				Name:        "arch",
-				Usage:       "Target CPU Architecture for the installer package (Only supported with '--type' deb, rpm, or msi)",
+				Usage:       "Target CPU Architecture for the installer package (Only supported with '--type' deb, rpm, msi, or pkg.tar.zst)",
 				Destination: &opt.Architecture,
 				Value:       "amd64",
 			},
@@ -124,6 +126,21 @@ func packageCommand() *cli.Command {
 				Name:        "disable-updates",
 				Usage:       "Disable auto updates on the generated package",
 				Destination: &opt.DisableUpdates,
+			},
+			&cli.BoolFlag{
+				Name:        "disable-setup-experience",
+				Usage:       "Disable setup experience for Linux or Windows hosts",
+				Destination: &opt.DisableSetupExperience,
+			},
+			&cli.BoolFlag{
+				Name:        "bypass-end-user-auth",
+				Usage:       "Skip the end-user authentication prompt during fleetd enrollment (applies to Linux and Windows hosts; macOS only handles end-user auth during MDM enrollment)",
+				Destination: &opt.BypassEndUserAuth,
+			},
+			&cli.BoolFlag{
+				Name:        "zero-touch",
+				Usage:       "Bundles components for Windows zero-touch",
+				Destination: &opt.WindowsZeroTouch,
 			},
 			&cli.StringFlag{
 				Name:        "update-url",
@@ -249,6 +266,25 @@ func packageCommand() *cli.Command {
 				EnvVars:     []string{"FLEETCTL_OSQUERY_DB"},
 				Destination: &opt.OsqueryDB,
 			},
+			&cli.UintFlag{
+				Name:        "cpu-quota",
+				Usage:       "CPU quota, as a percentage of one CPU core, that systemd enforces on fleetd (only available with '--type' deb, rpm, or pkg.tar.zst)",
+				Value:       20,
+				EnvVars:     []string{"FLEETCTL_CPU_QUOTA"},
+				Destination: &opt.CPUQuota,
+			},
+			&cli.StringFlag{
+				Name:        "outfile",
+				Usage:       "Output file for the generated package (default: named after the platform, architecture and, if fleetctl is logged in to --fleet-url, the fleet)",
+				Value:       "",
+				Destination: &opt.CustomOutfile,
+			},
+			&cli.BoolFlag{
+				Name:        "fleet-managed-host-identity-certificate",
+				Usage:       "Configures fleetd to use TPM-backed key to sign HTTP requests. This functionality is licensed under the Fleet EE License. Usage requires a current Fleet EE subscription.",
+				EnvVars:     []string{"FLEETCTL_FLEET_MANAGED_HOST_IDENTITY_CERTIFICATE"},
+				Destination: &opt.FleetManagedHostIdentityCertificate,
+			},
 		},
 		Action: func(c *cli.Context) error {
 			if opt.FleetURL != "" || opt.EnrollSecret != "" {
@@ -279,6 +315,15 @@ func packageCommand() *cli.Command {
 				}
 			}
 
+			if opt.FleetManagedHostIdentityCertificate {
+				if c.String("type") != "deb" && c.String("type") != "rpm" && c.String("type") != "pkg.tar.zst" {
+					return errors.New("--fleet-managed-host-identity-certificate is only supported for deb/rpm/pkg.tar.zst packages")
+				}
+				if opt.FleetTLSClientCertificate != "" {
+					return errors.New("--fleet-managed-host-identity-certificate and --fleet-tls-client-certificate may not be provided together")
+				}
+			}
+
 			// Perform checks on the provided update client certificate and key.
 			if (opt.UpdateTLSClientCertificate != "") != (opt.UpdateTLSClientKey != "") {
 				return errors.New("must specify both update-tls-client-certificate and update-tls-client-key")
@@ -291,6 +336,38 @@ func packageCommand() *cli.Command {
 
 			if opt.OsqueryDB != "" && !isAbsolutePath(opt.OsqueryDB, c.String("type")) {
 				return fmt.Errorf("--osquery-db must be an absolute path: %q", opt.OsqueryDB)
+			}
+
+			if c.IsSet("cpu-quota") {
+				switch c.String("type") {
+				case "deb", "rpm", "pkg.tar.zst":
+				default:
+					return errors.New("--cpu-quota is only supported for deb/rpm/pkg.tar.zst packages")
+				}
+				if opt.CPUQuota == 0 {
+					return errors.New("--cpu-quota must be greater than 0")
+				}
+			}
+
+			if opt.WindowsZeroTouch && c.String("type") != "msi" {
+				return errors.New("--zero-touch is only supported for msi packages")
+			}
+			if opt.WindowsZeroTouch && opt.BypassEndUserAuth {
+				return errors.New("--zero-touch and --bypass-end-user-auth may not be provided together")
+			}
+			if opt.WindowsZeroTouch && opt.DisableSetupExperience {
+				return errors.New("--zero-touch and --disable-setup-experience may not be provided together")
+			}
+			// A reset reinstalls the MSI without install-time properties,
+			// so it has to carry its URL and secret.
+			if opt.WindowsZeroTouch && (opt.FleetURL == "" || opt.EnrollSecret == "") {
+				return errors.New("--zero-touch requires --fleet-url and --enroll-secret")
+			}
+			if opt.WindowsZeroTouch && opt.FleetURL == constant.UnusedFlagKeyword {
+				return fmt.Errorf("--zero-touch and --fleet-url=%s may not be provided together", constant.UnusedFlagKeyword)
+			}
+			if opt.WindowsZeroTouch && opt.EnrollSecret == constant.UnusedFlagKeyword {
+				return fmt.Errorf("--zero-touch and --enroll-secret=%s may not be provided together", constant.UnusedFlagKeyword)
 			}
 
 			if runtime.GOOS == "windows" && c.String("type") != "msi" {
@@ -313,10 +390,10 @@ func packageCommand() *cli.Command {
 				}
 
 				switch c.String("type") {
-				case "msi", "deb", "rpm":
+				case "msi", "deb", "rpm", "pkg.tar.zst":
 					// ok
 				default:
-					return errors.New("Can only set --end-user-email when building an MSI, DEB, or RPM package.")
+					return errors.New("Can only set --end-user-email when building an msi, deb, rpm, or pkg.tar.zst package.")
 				}
 			}
 
@@ -338,9 +415,36 @@ func packageCommand() *cli.Command {
 				return errors.New("--use-system-configuration is only available for pkg installers")
 			}
 
+			if opt.CustomOutfile != "" {
+				switch c.String("type") {
+				case "deb":
+					if !strings.HasSuffix(opt.CustomOutfile, ".deb") {
+						return errors.New("output file must end with .deb for deb packages")
+					}
+				case "rpm":
+					if !strings.HasSuffix(opt.CustomOutfile, ".rpm") {
+						return errors.New("output file must end with .rpm for rpm packages")
+					}
+				case "pkg.tar.zst":
+					if !strings.HasSuffix(opt.CustomOutfile, ".pkg.tar.zst") {
+						return errors.New("output file must end with .pkg.tar.zst for pkg.tar.zst packages")
+					}
+				case "msi":
+					if !strings.HasSuffix(opt.CustomOutfile, ".msi") {
+						return errors.New("output file must end with .msi for msi packages")
+					}
+				case "pkg":
+					if !strings.HasSuffix(opt.CustomOutfile, ".pkg") {
+						return errors.New("output file must end with .pkg for pkg packages")
+					}
+				default:
+					return fmt.Errorf("unsupported package type %q for custom outfile", c.String("type"))
+				}
+			}
+
 			linuxPackage := false
 			switch c.String("type") {
-			case "deb", "rpm":
+			case "deb", "rpm", "pkg.tar.zst":
 				linuxPackage = true
 			}
 			windowsPackage := c.String("type") == "msi"
@@ -372,6 +476,13 @@ func packageCommand() *cli.Command {
 					opt.NativePlatform = "linux-arm64"
 				}
 				buildFunc = packaging.BuildRPM
+			case "pkg.tar.zst":
+				if opt.Architecture == packaging.ArchAmd64 {
+					opt.NativePlatform = "linux"
+				} else {
+					opt.NativePlatform = "linux-arm64"
+				}
+				buildFunc = packaging.BuildPkgTarZst
 			case "msi":
 				if opt.Architecture == packaging.ArchAmd64 {
 					opt.NativePlatform = "windows"
@@ -380,7 +491,7 @@ func packageCommand() *cli.Command {
 				}
 				buildFunc = packaging.BuildMSI
 			default:
-				return errors.New("type must be one of ('pkg', 'deb', 'rpm', 'msi')")
+				return errors.New("type must be one of ('pkg', 'deb', 'rpm', 'msi', 'pkg.tar.zst')")
 			}
 
 			// disable detailed logging unless verbose is set
@@ -389,6 +500,12 @@ func packageCommand() *cli.Command {
 			}
 
 			fmt.Println("Generating your fleetd agent...")
+			// opt is package-level, so reset what no flag sets.
+			opt.FleetName, opt.FleetID, opt.OtherFleets = "", 0, nil
+			if opt.CustomOutfile == "" {
+				f := fleetForPackage(c.String("config"), opt.FleetURL, opt.EnrollSecret, c.App.ErrWriter)
+				opt.FleetName, opt.FleetID, opt.OtherFleets = f.Name, f.ID, f.Others
+			}
 			path, err := buildFunc(opt)
 			if err != nil {
 				return err

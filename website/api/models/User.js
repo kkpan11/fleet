@@ -207,10 +207,15 @@ without necessarily having a billing card.`
       description: 'The primary buying situation the user selected when they signed up.',
       extendedDescription: 'User records created before 2024-03-14 will have this attribute set to ""',
       isIn: [
-        'eo-security',
-        'eo-it',
-        'mdm',
-        'vm',
+        'eo-security',// TODO: remove this value and migrate all users with this set to security-misc
+        'eo-it',// TODO: remove this value and migrate all users with this set to it-misc
+        'mdm',// TODO: remove this value and migrate all users with this set to it-major-mdm or it-gap-giller-mdm
+        'vm',// TODO: remove this value and migrate all users with this set to security-vm
+        'security-misc',
+        'security-vm',
+        'it-major-mdm',
+        'it-gap-filler-mdm',
+        'it-misc'
       ]
     },
 
@@ -232,10 +237,10 @@ without necessarily having a billing card.`
       isIn: [
         '1 - Unaware',
         '2 - Aware',
-        '3 - Intrigued',
-        '4 - Has use case',
-        '5 - Personally confident',
-        '6 - Has team buy-in'
+        '3 - Skeptical',
+        '4 - Enthusiastic',
+        '5 - Serious',
+        '6 - Proud'
       ],
       defaultsTo: '2 - Aware'
     },
@@ -276,6 +281,20 @@ without necessarily having a billing card.`
       description: 'Whether or not this user can access the query generator page',
       defaultsTo: false,
     },
+
+    fleetPremiumTrialType: {
+      type: 'string',
+      description: 'The type of Fleet Premium trial this user was given.',
+      isIn: [
+        'render trial',
+        'local trial',
+      ],
+    },
+
+    fleetPremiumTrialEmailSentAt: {
+      type: 'number',
+      description: 'A JS timestamp representing when this user was sent an email about their Fleet Premium trial',
+    }
 
     //  ╔═╗╔╦╗╔╗ ╔═╗╔╦╗╔═╗
     //  ║╣ ║║║╠╩╗║╣  ║║╚═╗

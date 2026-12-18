@@ -1,6 +1,6 @@
 package main
 
-// This tool builds Orbit binaries with versioninfo information.
+// This tool builds Orbit and Fleet Desktop windows binaries with versioninfo information.
 // https://learn.microsoft.com/en-us/windows/win32/menurc/versioninfo-resource
 
 import (
@@ -43,6 +43,19 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Task Manager shows the file description as the process name. The product name stays: AppLocker publisher rules can
+	// pin it.
+	info := resourceInfo{
+		productName:     "Fleet osquery",
+		fileDescription: constant.AgentDisplayName,
+		comments:        "Fleet osquery",
+	}
+	if strings.HasSuffix(*flagCmdDir, "desktop") {
+		info.productName = "Fleet Desktop"
+		info.fileDescription = "Fleet Desktop" // shown in Windows taskbar
+		info.comments = "Fleet Desktop"
+	}
+
 	// now we need to create the 'resource_windows.syso' metadata file which contains versioninfo data
 
 	// lets start with sanitizing the version data
@@ -64,7 +77,7 @@ func main() {
 
 	// now we can create the VersionInfo struct
 	targetIconPath := filepath.Join(*flagCmdDir, *flagIcon)
-	vi, err := createVersionInfo(vParts, targetIconPath, manifestPath)
+	vi, err := createVersionInfo(vParts, targetIconPath, manifestPath, info)
 	if err != nil {
 		zlog.Fatal().Err(err).Msg("parsing versioninfo")
 		os.Exit(1) //nolint:gocritic // ignore exitAfterDefer
@@ -97,9 +110,15 @@ func main() {
 	}
 }
 
+type resourceInfo struct {
+	productName     string
+	fileDescription string
+	comments        string
+}
+
 // createVersionInfo returns a VersionInfo struct pointer to be used to generate the 'resource_windows.syso'
 // metadata file (see writeResourceSyso).
-func createVersionInfo(vParts []string, iconPath string, manifestPath string) (*goversioninfo.VersionInfo, error) {
+func createVersionInfo(vParts []string, iconPath string, manifestPath string, ri resourceInfo) (*goversioninfo.VersionInfo, error) {
 	vIntParts := make([]int, 0, len(vParts))
 	for _, p := range vParts {
 		v, err := strconv.Atoi(p)
@@ -143,16 +162,16 @@ func createVersionInfo(vParts []string, iconPath string, manifestPath string) (*
 			FileSubType:   "00",
 		},
 		StringFileInfo: goversioninfo.StringFileInfo{
-			Comments:         "Fleet osquery",
-			CompanyName:      "Fleet Device Management (fleetdm.com)",
-			FileDescription:  "Orbit osquery runtime and autoupdater",
+			Comments:         ri.comments,
+			CompanyName:      constant.AgentPublisher,
+			FileDescription:  ri.fileDescription,
 			FileVersion:      version,
 			InternalName:     "",
 			LegalCopyright:   copyright,
 			LegalTrademarks:  "",
 			OriginalFilename: "",
 			PrivateBuild:     "",
-			ProductName:      "Fleet osquery",
+			ProductName:      ri.productName,
 			ProductVersion:   version,
 			SpecialBuild:     "",
 		},
@@ -208,10 +227,10 @@ func buildTargetBinary(cmdDir string, version string, binaryPath string, arch st
 	// check if cmdDir contains desktop
 	// if it does, add -ldflags "-H=windowsgui" to exec.Command
 	if strings.Contains(cmdDir, "desktop") {
-		linkFlags := fmt.Sprintf("-H=windowsgui -X=main.version=%s", version)
+		linkFlags := fmt.Sprintf("-s -w -H=windowsgui -X=main.version=%s", version)
 		buildExec = exec.Command("go", "build", "-ldflags", linkFlags, "-o", outputBinary)
 	} else {
-		linkFlags := fmt.Sprintf("-X=github.com/fleetdm/fleet/v4/orbit/pkg/build.Version=%s", version)
+		linkFlags := fmt.Sprintf("-s -w -X=github.com/fleetdm/fleet/v4/orbit/pkg/build.Version=%s", version)
 		buildExec = exec.Command("go", "build", "-ldflags", linkFlags, "-o", outputBinary)
 	}
 	buildExec.Env = append(os.Environ(), "GOOS=windows", fmt.Sprintf("GOARCH=%s", arch))

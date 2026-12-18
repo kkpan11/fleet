@@ -1,3 +1,5 @@
+import classnames from "classnames";
+import { omit } from "lodash";
 import React, {
   useContext,
   useState,
@@ -6,81 +8,69 @@ import React, {
   useCallback,
   useMemo,
 } from "react";
-import { InjectedRouter } from "react-router";
 import { useQuery } from "react-query";
+import { InjectedRouter } from "react-router";
 
+import Card from "components/Card";
+import DataError from "components/DataError";
+import FleetsDropdown from "components/FleetsDropdown";
+import LastUpdatedText from "components/LastUpdatedText";
+import MainContent from "components/MainContent";
+import PageLoadingSpinner from "components/PageLoadingSpinner";
+import { ITableQueryData } from "components/TableContainer/TableContainer";
+import { notify } from "components/ToastNotification";
 import { AppContext } from "context/app";
-import { NotificationContext } from "context/notification";
-
-import paths from "router/paths";
-
+import { useTeamIdParam } from "hooks/useTeamIdParam";
+import { isHistoricalDataEnabled } from "interfaces/charts";
+import { IConfig } from "interfaces/config";
 import {
   IEnrollSecret,
   IEnrollSecretsResponse,
 } from "interfaces/enroll_secret";
-import { IHostSummary, IHostSummaryPlatforms } from "interfaces/host_summary";
+import { IHostSummary } from "interfaces/host_summary";
 import { ILabelSummary } from "interfaces/label";
-import { IMacadminAggregate } from "interfaces/macadmins";
 import {
   IMdmStatusCardData,
   IMdmSummaryResponse,
   IMdmSummaryMdmSolution,
 } from "interfaces/mdm";
-import { ISoftwareResponse, ISoftwareCountResponse } from "interfaces/software";
 import { API_ALL_TEAMS_ID, ITeam } from "interfaces/team";
-import { IConfig } from "interfaces/config";
-
-import { useTeamIdParam } from "hooks/useTeamIdParam";
-
+import paths from "router/paths";
+import configAPI from "services/entities/config";
 import enrollSecretsAPI from "services/entities/enroll_secret";
 import hostSummaryAPI from "services/entities/host_summary";
-import macadminsAPI from "services/entities/macadmins";
+import hosts from "services/entities/hosts";
 import softwareAPI, {
-  ISoftwareQueryKey,
-  ISoftwareCountQueryKey,
+  ISoftwareVersionsQueryKey,
+  ISoftwareVersionsResponse,
 } from "services/entities/software";
 import teamsAPI, { ILoadTeamsResponse } from "services/entities/teams";
-import configAPI from "services/entities/config";
-import hosts from "services/entities/hosts";
-
+import { DEFAULT_USE_QUERY_OPTIONS } from "utilities/constants";
 import sortUtils from "utilities/sort";
-import {
-  DEFAULT_USE_QUERY_OPTIONS,
-  PlatformValueOptions,
-} from "utilities/constants";
+import { getPathWithQueryParams } from "utilities/url";
 
-import { ITableQueryData } from "components/TableContainer/TableContainer";
-
-import TeamsDropdown from "components/TeamsDropdown";
-import Spinner from "components/Spinner";
-import CustomLink from "components/CustomLink";
-import { SingleValue } from "react-select-5";
-import DropdownWrapper from "components/forms/fields/DropdownWrapper";
-import { CustomOptionType } from "components/forms/fields/DropdownWrapper/DropdownWrapper";
-import MainContent from "components/MainContent";
-import LastUpdatedText from "components/LastUpdatedText";
-import Card from "components/Card";
-import DataError from "components/DataError";
-
-import {
-  LOW_DISK_SPACE_GB,
-  PLATFORM_DROPDOWN_OPTIONS,
-  PLATFORM_NAME_TO_LABEL_NAME,
-} from "./helpers";
-import useInfoCard from "./components/InfoCard";
-import PlatformHostCounts from "./sections/PlatformHostCounts";
-import MetricsHostCounts from "./sections/MetricsHostCounts";
-import ActivityFeed from "./cards/ActivityFeed";
-import Software from "./cards/Software";
-import LearnFleet from "./cards/LearnFleet";
-import WelcomeHost from "./cards/WelcomeHost";
-import Mdm from "./cards/MDM";
-import Munki from "./cards/Munki";
-import OperatingSystems from "./cards/OperatingSystems";
 import AddHostsModal from "../../components/AddHostsModal";
-import MdmSolutionModal from "./components/MdmSolutionModal";
+
+import ActivityFeed from "./cards/ActivityFeed";
+import ChartCard from "./cards/ChartCard";
+import {
+  HostsEnrolledCard,
+  IHostPlatformCounts,
+} from "./cards/HostsEnrolledCard";
+import LearnFleet from "./cards/LearnFleet";
+import Mdm from "./cards/MDM";
+import Software from "./cards/Software";
+import WelcomeHost from "./cards/WelcomeHost";
 import ActivityFeedAutomationsModal from "./components/ActivityFeedAutomationsModal";
 import { IAFAMFormData } from "./components/ActivityFeedAutomationsModal/ActivityFeedAutomationsModal";
+import useInfoCard from "./components/InfoCard";
+import MdmSolutionModal from "./components/MdmSolutionModal";
+import getPlatformHostCounts, {
+  DashboardGridCard,
+  getDashboardGridLayout,
+  shouldShowSoftwareCard,
+  snapToGridRows,
+} from "./helpers";
 
 const baseClass = "dashboard-page";
 
@@ -91,7 +81,8 @@ interface IDashboardProps {
     search: string;
     hash?: string;
     query: {
-      team_id?: string;
+      fleet_id?: string;
+      manage_automations?: string;
     };
   };
 }
@@ -104,7 +95,6 @@ const DashboardPage = ({ router, location }: IDashboardProps): JSX.Element => {
     isPremiumTier,
     isOnGlobalTeam,
   } = useContext(AppContext);
-  const { renderFlash } = useContext(NotificationContext);
 
   const {
     currentTeamId,
@@ -123,35 +113,19 @@ const DashboardPage = ({ router, location }: IDashboardProps): JSX.Element => {
     includeNoTeam: false,
   });
 
-  const [
-    selectedPlatform,
-    setSelectedPlatform,
-  ] = useState<PlatformValueOptions>("all");
-  const [
-    selectedPlatformLabelId,
-    setSelectedPlatformLabelId,
-  ] = useState<number>();
   const [labels, setLabels] = useState<ILabelSummary[]>();
-  const [macCount, setMacCount] = useState(0);
-  const [windowsCount, setWindowsCount] = useState(0);
-  const [linuxCount, setLinuxCount] = useState(0);
-  const [chromeCount, setChromeCount] = useState(0);
-  const [iosCount, setIosCount] = useState(0);
-  const [ipadosCount, setIpadosCount] = useState(0);
-  const [androidCount, setAndroidCount] = useState(0);
-  const [missingCount, setMissingCount] = useState(0);
-  const [lowDiskSpaceCount, setLowDiskSpaceCount] = useState(0);
   const [showActivityFeedTitle, setShowActivityFeedTitle] = useState(false);
   const [softwareTitleDetail, setSoftwareTitleDetail] = useState<
     JSX.Element | string | null
   >("");
-  const [softwareNavTabIndex, setSoftwareNavTabIndex] = useState(0);
+  const [softwareNavTabIndex, setSoftwareNavTabIndex] = useState(1);
   const [softwarePageIndex, setSoftwarePageIndex] = useState(0);
-  const [softwareActionUrl, setSoftwareActionUrl] = useState<string>();
   const [showMdmCard, setShowMdmCard] = useState(true);
   const [showSoftwareCard, setShowSoftwareCard] = useState(false);
   const [showAddHostsModal, setShowAddHostsModal] = useState(false);
   const [showMdmSolutionModal, setShowMdmSolutionModal] = useState(false);
+  const [mdmHeight, setMdmHeight] = useState<number>();
+  const mdmRef = useRef<HTMLDivElement>(null);
   const [
     showActivityFeedAutomationsModal,
     setShowActivityFeedAutomationsModal,
@@ -160,8 +134,6 @@ const DashboardPage = ({ router, location }: IDashboardProps): JSX.Element => {
     updatingActivityFeedAutomations,
     setUpdatingActivityFeedAutomations,
   ] = useState(false);
-  const [showOperatingSystemsUI, setShowOperatingSystemsUI] = useState(false);
-  const [showHostsUI, setShowHostsUI] = useState(false); // Hides UI on first load only
   const [mdmStatusData, setMdmStatusData] = useState<IMdmStatusCardData[]>([]);
   const [mdmSolutions, setMdmSolutions] = useState<
     IMdmSummaryMdmSolution[] | null
@@ -173,33 +145,42 @@ const DashboardPage = ({ router, location }: IDashboardProps): JSX.Element => {
     JSX.Element | string | null
   >();
 
-  useEffect(() => {
-    const platformByPathname =
-      PLATFORM_DROPDOWN_OPTIONS?.find((platform) => platform.path === pathname)
-        ?.value || "all";
-
-    setSelectedPlatform(platformByPathname);
-  }, [pathname]);
-
   const canEnrollHosts =
     isGlobalAdmin || isGlobalMaintainer || isTeamAdmin || isTeamMaintainer;
   const canEnrollGlobalHosts = isGlobalAdmin || isGlobalMaintainer;
   const canEditActivityFeedAutomations =
     isGlobalAdmin && teamIdForApi === API_ALL_TEAMS_ID;
 
+  // Open activity feed automations modal via deep-link (e.g. from the
+  // command palette). Gate on the same predicate as the in-page action —
+  // the param must not bypass role/team checks. Wait for the user's role
+  // flags and the team route to resolve before evaluating, so an
+  // authorized global admin isn't denied the modal on direct page load
+  // while AppContext is still hydrating.
+  useEffect(() => {
+    if (location.query.manage_automations !== "1") return;
+    if (isGlobalAdmin === undefined || !isRouteOk) return;
+    if (canEditActivityFeedAutomations) {
+      setShowActivityFeedAutomationsModal(true);
+    }
+    const rest = { ...location.query };
+    delete rest.manage_automations;
+    router.replace({ pathname, query: rest });
+  }, [
+    location.query,
+    pathname,
+    router,
+    canEditActivityFeedAutomations,
+    setShowActivityFeedAutomationsModal,
+    isGlobalAdmin,
+    isRouteOk,
+  ]);
+
   const { data: config, refetch: refetchConfig } = useQuery<
     IConfig,
     Error,
     IConfig
   >(["config"], () => configAPI.loadAll(), { ...DEFAULT_USE_QUERY_OPTIONS });
-
-  // TODO(android): remove this when the feature flag is removed
-  const platformOptions = useMemo(() => {
-    if (!config?.android_enabled) {
-      return PLATFORM_DROPDOWN_OPTIONS.filter((o) => o.value !== "android");
-    }
-    return [...PLATFORM_DROPDOWN_OPTIONS];
-  }, [config?.android_enabled]);
 
   const { data: teams, isLoading: isLoadingTeams } = useQuery<
     ILoadTeamsResponse,
@@ -208,64 +189,25 @@ const DashboardPage = ({ router, location }: IDashboardProps): JSX.Element => {
   >(["teams"], () => teamsAPI.loadAll(), {
     enabled: !!isPremiumTier,
     select: (data: ILoadTeamsResponse) =>
-      data.teams.sort((a, b) => sortUtils.caseInsensitiveAsc(a.name, b.name)),
+      data.fleets.sort((a, b) => sortUtils.caseInsensitiveAsc(a.name, b.name)),
   });
 
-  const {
-    data: hostSummaryData,
-    isFetching: isHostSummaryFetching,
-    error: errorHosts,
-  } = useQuery<IHostSummary, Error, IHostSummary>(
-    ["host summary", teamIdForApi, isPremiumTier, selectedPlatform],
-    () =>
-      hostSummaryAPI.getSummary({
-        teamId: teamIdForApi,
-        platform: selectedPlatform !== "all" ? selectedPlatform : undefined,
-        lowDiskSpace: isPremiumTier ? LOW_DISK_SPACE_GB : undefined,
-      }),
+  const { data: hostSummaryData, error: errorHosts } = useQuery<
+    IHostSummary,
+    Error,
+    IHostSummary
+  >(
+    ["host summary", teamIdForApi],
+    () => hostSummaryAPI.getSummary({ teamId: teamIdForApi }),
     {
       enabled: isRouteOk,
-      select: (data: IHostSummary) => data,
-      onSuccess: (data: IHostSummary) => {
-        setLabels(data.builtin_labels);
-        if (isPremiumTier) {
-          setMissingCount(data.missing_30_days_count || 0);
-          setLowDiskSpaceCount(data.low_disk_space_count || 0);
-        }
-        const macHosts = data.platforms?.find(
-          (platform: IHostSummaryPlatforms) => platform.platform === "darwin"
-        ) || { platform: "darwin", hosts_count: 0 };
-
-        const windowsHosts = data.platforms?.find(
-          (platform: IHostSummaryPlatforms) => platform.platform === "windows"
-        ) || { platform: "windows", hosts_count: 0 };
-
-        const chomeOSHosts = data.platforms?.find(
-          (platform: IHostSummaryPlatforms) => platform.platform === "chrome"
-        ) || { platform: "chrome", hosts_count: 0 };
-
-        const iOSHosts = data.platforms?.find(
-          (platform: IHostSummaryPlatforms) => platform.platform === "ios"
-        ) || { platform: "ios", hosts_count: 0 };
-
-        const iPadOSHosts = data.platforms?.find(
-          (platform: IHostSummaryPlatforms) => platform.platform === "ipados"
-        ) || { platform: "ipados", hosts_count: 0 };
-
-        const androidHosts = data.platforms?.find(
-          (platform: IHostSummaryPlatforms) => platform.platform === "android"
-        ) || { platform: "android", hosts_count: 0 };
-
-        setMacCount(macHosts.hosts_count);
-        setWindowsCount(windowsHosts.hosts_count);
-        setLinuxCount(data.all_linux_count);
-        setChromeCount(chomeOSHosts.hosts_count);
-        setIosCount(iOSHosts.hosts_count);
-        setIpadosCount(iPadOSHosts.hosts_count);
-        setAndroidCount(androidHosts.hosts_count);
-        setShowHostsUI(true);
-      },
+      onSuccess: (data: IHostSummary) => setLabels(data.builtin_labels),
     }
+  );
+
+  const totalCounts = useMemo<IHostPlatformCounts>(
+    () => getPlatformHostCounts(hostSummaryData?.platforms),
+    [hostSummaryData]
   );
 
   const { isLoading: isGlobalSecretsLoading, data: globalSecrets } = useQuery<
@@ -299,34 +241,67 @@ const DashboardPage = ({ router, location }: IDashboardProps): JSX.Element => {
     ? teams?.find((t) => t.id === currentTeamId)?.features
     : config?.features;
   const isSoftwareEnabled = !!featuresConfig?.enable_software_inventory;
+
+  const teamHistoricalData = useMemo(
+    () =>
+      isAnyTeamSelected
+        ? teams?.find((t) => t.id === currentTeamId)?.features?.historical_data
+        : undefined,
+    [isAnyTeamSelected, teams, currentTeamId]
+  );
+  const historicalDataEnabled = useMemo(
+    () => ({
+      uptime: isHistoricalDataEnabled(
+        config?.features?.historical_data,
+        teamHistoricalData,
+        "uptime"
+      ),
+      vulnerabilities: isHistoricalDataEnabled(
+        config?.features?.historical_data,
+        teamHistoricalData,
+        "vulnerabilities"
+      ),
+    }),
+    [config?.features?.historical_data, teamHistoricalData]
+  );
+  const historicalDataGloballyEnabled = useMemo(
+    () => ({
+      uptime: config?.features?.historical_data?.uptime ?? true,
+      vulnerabilities:
+        config?.features?.historical_data?.vulnerabilities ?? true,
+    }),
+    [config?.features?.historical_data]
+  );
   const isViewingVulnerableSoftware = !!softwareNavTabIndex; // we can take the tab index as a boolean to represent the vulnerable flag
 
   const SOFTWARE_DEFAULT_SORT_DIRECTION = "desc";
   const SOFTWARE_DEFAULT_SORT_HEADER = "hosts_count";
-  const SOFTWARE_DEFAULT_PAGE_SIZE = 8;
+  const SOFTWARE_DEFAULT_PAGE_SIZE = 4;
 
   const {
     data: software,
     isFetching: isSoftwareFetching,
     error: errorSoftware,
   } = useQuery<
-    ISoftwareResponse,
+    ISoftwareVersionsResponse,
     Error,
-    ISoftwareResponse,
-    ISoftwareQueryKey[]
+    ISoftwareVersionsResponse,
+    ISoftwareVersionsQueryKey[]
   >(
     [
       {
-        scope: "software",
+        scope: "software-versions",
         page: softwarePageIndex,
         perPage: SOFTWARE_DEFAULT_PAGE_SIZE,
         orderDirection: SOFTWARE_DEFAULT_SORT_DIRECTION,
         orderKey: SOFTWARE_DEFAULT_SORT_HEADER,
         teamId: teamIdForApi,
         vulnerable: isViewingVulnerableSoftware,
+        without_vulnerability_details: true,
       },
     ],
-    ({ queryKey }) => softwareAPI.load(queryKey[0]),
+    ({ queryKey }) =>
+      softwareAPI.getSoftwareVersions(omit(queryKey[0], "scope")),
     {
       enabled: isRouteOk && isSoftwareEnabled,
       keepPreviousData: true,
@@ -345,40 +320,40 @@ const DashboardPage = ({ router, location }: IDashboardProps): JSX.Element => {
       setSoftwareTitleDetail(
         <LastUpdatedText
           lastUpdatedAt={software.counts_updated_at}
-          customTooltipText={
-            <>
-              Fleet periodically queries all hosts to
-              <br />
-              retrieve software. Click to view
-              <br />
-              hosts for the most up-to-date lists.
-            </>
-          }
+          customTooltipText="Fleet periodically queries all hosts to retrieve software. Click to view hosts for the most up-to-date lists."
         />
       );
     } else if (!isViewingVulnerableSoftware) {
       setShowSoftwareCard(false);
       setSoftwareTitleDetail(null);
     }
-    // For vulnerable software with no results, the count query will handle showing the card.
+    // For vulnerable software with no results, the count query handles card visibility.
   }, [software, isViewingVulnerableSoftware]);
 
   // If viewing vulnerable software and no results are returned,
-  // fetch the count of non-vulnerable software to decide if the card should be shown.
+  // check total software count via a 1-row versions request to decide if the card should be shown.
   const shouldFetchSoftwareCount =
     isSoftwareEnabled && // Needed to prevent race condition with isSoftwareFetching
     !isSoftwareFetching &&
     isViewingVulnerableSoftware &&
     (!software?.software || software?.software.length === 0);
 
-  useQuery<ISoftwareCountResponse, Error, number, ISoftwareCountQueryKey[]>(
+  useQuery<
+    ISoftwareVersionsResponse,
+    Error,
+    number,
+    ISoftwareVersionsQueryKey[]
+  >(
     [
       {
-        scope: "softwareCount",
+        scope: "software-versions",
+        page: 0,
+        perPage: 1,
         teamId: teamIdForApi,
       },
     ],
-    ({ queryKey }) => softwareAPI.getCount(queryKey[0]),
+    ({ queryKey }) =>
+      softwareAPI.getSoftwareVersions(omit(queryKey[0], "scope")),
     {
       enabled: isRouteOk && shouldFetchSoftwareCount,
       keepPreviousData: true,
@@ -394,95 +369,61 @@ const DashboardPage = ({ router, location }: IDashboardProps): JSX.Element => {
   const { isFetching: isMdmFetching, error: errorMdm } = useQuery<
     IMdmSummaryResponse,
     Error
-  >(
-    [`mdm-${selectedPlatform}`, teamIdForApi],
-    () => hosts.getMdmSummary(selectedPlatform, teamIdForApi),
-    {
-      enabled: isRouteOk && !["linux", "chrome"].includes(selectedPlatform),
-      onSuccess: ({
-        counts_updated_at,
-        mobile_device_management_solution,
-        mobile_device_management_enrollment_status: {
-          enrolled_automated_hosts_count,
-          enrolled_manual_hosts_count,
-          unenrolled_hosts_count,
-          pending_hosts_count,
-          hosts_count,
-        },
-      }) => {
-        if (hosts_count === 0 && mobile_device_management_solution === null) {
-          setShowMdmCard(false);
-          return;
-        }
-
-        setMdmTitleDetail(
-          <LastUpdatedText
-            lastUpdatedAt={counts_updated_at}
-            whatToRetrieve="MDM information"
-          />
-        );
-        const statusData: IMdmStatusCardData[] = [
-          {
-            status: "On (manual)",
-            hosts: enrolled_manual_hosts_count,
-          },
-          {
-            status: "On (automatic)",
-            hosts: enrolled_automated_hosts_count,
-          },
-          { status: "Off", hosts: unenrolled_hosts_count },
-        ];
-        isPremiumTier &&
-          statusData.push({
-            status: "Pending",
-            hosts: pending_hosts_count || 0,
-          });
-        setMdmStatusData(statusData);
-        setMdmSolutions(mobile_device_management_solution);
-        setShowMdmCard(true);
+  >(["mdm-all", teamIdForApi], () => hosts.getMdmSummary("all", teamIdForApi), {
+    enabled: isRouteOk,
+    onSuccess: ({
+      counts_updated_at,
+      mobile_device_management_solution,
+      mobile_device_management_enrollment_status: {
+        enrolled_automated_hosts_count,
+        enrolled_manual_hosts_count,
+        enrolled_personal_hosts_count,
+        enrolled_manual_personal_hosts_count,
+        unenrolled_hosts_count,
+        pending_hosts_count,
+        hosts_count,
       },
-    }
-  );
-
-  const {
-    data: macAdminsData,
-    isFetching: isMacAdminsFetching,
-    error: errorMacAdmins,
-  } = useQuery<IMacadminAggregate, Error, IMacadminAggregate["macadmins"]>(
-    ["macAdmins", teamIdForApi],
-    () => macadminsAPI.loadAll(teamIdForApi),
-    {
-      select: (data) => data.macadmins,
-      keepPreviousData: true,
-      enabled: isRouteOk && selectedPlatform === "darwin",
-    }
-  );
-  const {
-    munki_issues: munkiIssues,
-    munki_versions: munkiVersions,
-    counts_updated_at: munkiCountsUpdatedAt,
-  } = macAdminsData || {};
-
-  // Sets selected platform label id for links to filtered manage host page
-  useEffect(() => {
-    if (labels) {
-      const getLabel = (
-        labelString: string,
-        summaryLabels: ILabelSummary[]
-      ): ILabelSummary | undefined => {
-        return Object.values(summaryLabels).find((label: ILabelSummary) => {
-          return label.label_type === "builtin" && label.name === labelString;
-        });
-      };
-
-      if (selectedPlatform !== "all") {
-        const labelValue = PLATFORM_NAME_TO_LABEL_NAME[selectedPlatform];
-        setSelectedPlatformLabelId(getLabel(labelValue, labels)?.id);
-      } else {
-        setSelectedPlatformLabelId(undefined);
+    }) => {
+      if (hosts_count === 0 && mobile_device_management_solution === null) {
+        setShowMdmCard(false);
+        return;
       }
-    }
-  }, [labels, selectedPlatform]);
+
+      setMdmTitleDetail(
+        <LastUpdatedText
+          lastUpdatedAt={counts_updated_at}
+          whatToRetrieve="MDM information"
+        />
+      );
+      const statusData: IMdmStatusCardData[] = [
+        {
+          status: "On (manual)",
+          hosts: enrolled_manual_hosts_count,
+        },
+        {
+          status: "On (personal)",
+          hosts: enrolled_personal_hosts_count,
+        },
+        {
+          status: "On (automatic)",
+          hosts: enrolled_automated_hosts_count,
+        },
+        {
+          status: "On (manual - personal)",
+          hosts: enrolled_manual_personal_hosts_count,
+        },
+        { status: "Off", hosts: unenrolled_hosts_count },
+      ];
+      isPremiumTier &&
+        statusData.push({
+          status: "Pending",
+          hosts: pending_hosts_count || 0,
+        });
+      setMdmStatusData(statusData);
+      setMdmSolutions(mobile_device_management_solution);
+      setShowMdmCard(true);
+    },
+  });
 
   const toggleAddHostsModal = () => {
     setShowAddHostsModal(!showAddHostsModal);
@@ -499,14 +440,13 @@ const DashboardPage = ({ router, location }: IDashboardProps): JSX.Element => {
   };
 
   const onSoftwareTabChange = (index: number) => {
-    const { SOFTWARE_TITLES } = paths;
     setSoftwareNavTabIndex(index);
-    setSoftwareActionUrl &&
-      setSoftwareActionUrl(
-        index === 1 ? `${SOFTWARE_TITLES}?vulnerable=true` : SOFTWARE_TITLES
-      );
     setSoftwarePageIndex(0);
   };
+
+  useEffect(() => {
+    setSoftwarePageIndex(0);
+  }, [teamIdForApi]);
 
   let refetchActivities = () => {
     /* noop */
@@ -535,15 +475,12 @@ const DashboardPage = ({ router, location }: IDashboardProps): JSX.Element => {
             },
           });
         }
-        renderFlash(
-          "success",
-          "Successfully updated activity feed automations."
-        );
+        notify.success("Successfully updated activity feed automations.");
         setShowActivityFeedAutomationsModal(false);
-      } catch {
-        renderFlash(
-          "error",
-          "Couldn't update activity feed automations. Please try again."
+      } catch (e) {
+        notify.error(
+          "Couldn't update activity feed automations. Please try again.",
+          { response: e }
         );
       } finally {
         setUpdatingActivityFeedAutomations(false);
@@ -555,48 +492,7 @@ const DashboardPage = ({ router, location }: IDashboardProps): JSX.Element => {
       config?.webhook_settings.activities_webhook.destination_url,
       config?.webhook_settings.activities_webhook.enable_activities_webhook,
       refetchConfig,
-      renderFlash,
     ]
-  );
-
-  const HostCountCards = errorHosts ? (
-    <Card borderRadiusSize="large">
-      <DataError verticalPaddingSize="pad-large" />
-    </Card>
-  ) : (
-    <>
-      <PlatformHostCounts
-        androidDevEnabled={!!config?.android_enabled}
-        currentTeamId={teamIdForApi}
-        macCount={macCount}
-        windowsCount={windowsCount}
-        linuxCount={linuxCount}
-        chromeCount={chromeCount}
-        iosCount={iosCount}
-        ipadosCount={ipadosCount}
-        androidCount={androidCount}
-        builtInLabels={labels}
-        selectedPlatform={selectedPlatform}
-        totalHostCount={
-          !isHostSummaryFetching && !errorHosts
-            ? hostSummaryData?.totals_hosts_count
-            : undefined
-        }
-      />
-      <MetricsHostCounts
-        currentTeamId={teamIdForApi}
-        selectedPlatform={selectedPlatform}
-        totalHostCount={
-          !isHostSummaryFetching && !errorHosts
-            ? hostSummaryData?.totals_hosts_count
-            : undefined
-        }
-        isPremiumTier={isPremiumTier}
-        missingCount={missingCount}
-        lowDiskSpaceCount={lowDiskSpaceCount}
-        selectedPlatformLabelId={selectedPlatformLabelId}
-      />
-    </>
   );
 
   const WelcomeHostCard = useInfoCard({
@@ -623,8 +519,7 @@ const DashboardPage = ({ router, location }: IDashboardProps): JSX.Element => {
     showTitle: showActivityFeedTitle,
     action: canEditActivityFeedAutomations
       ? {
-          type: "button",
-          text: "Manage automations",
+          type: "automations",
           onClick: () => setShowActivityFeedAutomationsModal(true),
         }
       : undefined,
@@ -636,18 +531,20 @@ const DashboardPage = ({ router, location }: IDashboardProps): JSX.Element => {
         router={router}
       />
     ),
+    className: `activity-feed-card ${baseClass}__grid-card`,
   });
 
   const SoftwareCard = useInfoCard({
-    title: "Software",
+    title: "Vulnerable software",
     action: {
       type: "link",
       text: "View all software",
-      to: "software",
+      to: getPathWithQueryParams(paths.SOFTWARE_INVENTORY, {
+        fleet_id: teamIdForApi,
+        vulnerable: isViewingVulnerableSoftware || undefined,
+      }),
     },
-    actionUrl: softwareActionUrl,
     titleDetail: softwareTitleDetail,
-    showTitle: !isSoftwareFetching,
     children: (
       <Software
         errorSoftware={errorSoftware}
@@ -662,41 +559,7 @@ const DashboardPage = ({ router, location }: IDashboardProps): JSX.Element => {
         softwarePageIndex={softwarePageIndex}
       />
     ),
-  });
-
-  const munkiTitleDetail = useMemo(
-    () => (
-      <LastUpdatedText
-        lastUpdatedAt={munkiCountsUpdatedAt}
-        whatToRetrieve="Munki"
-      />
-    ),
-    [munkiCountsUpdatedAt]
-  );
-
-  const MunkiCard = useInfoCard({
-    title: "Munki",
-    titleDetail: munkiTitleDetail,
-    showTitle: !isMacAdminsFetching,
-    description: (
-      <p>
-        Munki is a tool for managing software on macOS devices.{" "}
-        <CustomLink
-          url="https://www.munki.org/munki/"
-          text="Learn about Munki"
-          newTab
-        />
-      </p>
-    ),
-    children: (
-      <Munki
-        errorMacAdmins={errorMacAdmins}
-        isMacAdminsFetching={isMacAdminsFetching}
-        munkiIssuesData={munkiIssues || []}
-        munkiVersionsData={munkiVersions || []}
-        selectedTeamId={currentTeamId}
-      />
-    ),
+    className: `${baseClass}__grid-card`,
   });
 
   const MDMCard = useInfoCard({
@@ -712,7 +575,6 @@ const DashboardPage = ({ router, location }: IDashboardProps): JSX.Element => {
         error={errorMdm}
         mdmStatusData={mdmStatusData}
         mdmSolutions={mdmSolutions}
-        selectedPlatformLabelId={selectedPlatformLabelId}
         selectedTeamId={currentTeamId}
         onClickMdmSolution={(mdmSolution) => {
           selectedMdmSolutionName.current = mdmSolution.name;
@@ -722,107 +584,10 @@ const DashboardPage = ({ router, location }: IDashboardProps): JSX.Element => {
     ),
   });
 
-  const OperatingSystemsCard = useInfoCard({
-    title: "Operating systems",
-    showTitle: showOperatingSystemsUI,
-    children: (
-      <OperatingSystems
-        currentTeamId={teamIdForApi}
-        selectedPlatform={selectedPlatform}
-        showTitle={showOperatingSystemsUI}
-        setShowTitle={setShowOperatingSystemsUI}
-      />
-    ),
-  });
-
-  const allLayout = () => {
-    return (
-      <div className={`${baseClass}__section`}>
-        {!isAnyTeamSelected &&
-          canEnrollGlobalHosts &&
-          hostSummaryData &&
-          hostSummaryData?.totals_hosts_count < 2 && (
-            <>
-              {WelcomeHostCard}
-              {LearnFleetCard}
-            </>
-          )}
-        {showSoftwareCard && SoftwareCard}
-        {!isAnyTeamSelected && isOnGlobalTeam && <>{ActivityFeedCard}</>}
-        {showMdmCard && <>{MDMCard}</>}
-      </div>
-    );
-  };
-
-  const macOSLayout = () => (
-    <>
-      <div className={`${baseClass}__section`}>{OperatingSystemsCard}</div>
-      {showMdmCard && <div className={`${baseClass}__section`}>{MDMCard}</div>}
-      {!!munkiVersions && (
-        <div className={`${baseClass}__section`}>{MunkiCard}</div>
-      )}
-    </>
-  );
-
-  const windowsLayout = () => (
-    <>
-      <div className={`${baseClass}__section`}>{OperatingSystemsCard}</div>
-      {showMdmCard && <div className={`${baseClass}__section`}>{MDMCard}</div>}
-    </>
-  );
-  const linuxLayout = () => null;
-
-  const chromeLayout = () => (
-    <>
-      <div className={`${baseClass}__section`}>{OperatingSystemsCard}</div>
-    </>
-  );
-
-  const iosLayout = () => (
-    <>
-      <div className={`${baseClass}__section`}>{OperatingSystemsCard}</div>
-      {showMdmCard && <div className={`${baseClass}__section`}>{MDMCard}</div>}
-    </>
-  );
-
-  const ipadosLayout = () => (
-    <>
-      <div className={`${baseClass}__section`}>{OperatingSystemsCard}</div>
-      {showMdmCard && <div className={`${baseClass}__section`}>{MDMCard}</div>}
-    </>
-  );
-
-  const androidLayout = () => (
-    <>
-      {showMdmCard && <div className={`${baseClass}__section`}>{MDMCard}</div>}
-    </>
-  );
-
-  const renderCards = () => {
-    switch (selectedPlatform) {
-      case "darwin":
-        return macOSLayout();
-      case "windows":
-        return windowsLayout();
-      case "linux":
-        return linuxLayout();
-      case "chrome":
-        return chromeLayout();
-      case "ios":
-        return iosLayout();
-      case "ipados":
-        return ipadosLayout();
-      case "android":
-        return androidLayout();
-      default:
-        return allLayout();
-    }
-  };
-
   const renderAddHostsModal = () => {
     const enrollSecret = isAnyTeamSelected
-      ? teamSecrets?.[0].secret
-      : globalSecrets?.[0].secret;
+      ? teamSecrets?.[0]?.secret
+      : globalSecrets?.[0]?.secret;
 
     return (
       <AddHostsModal
@@ -847,7 +612,6 @@ const DashboardPage = ({ router, location }: IDashboardProps): JSX.Element => {
     return (
       <MdmSolutionModal
         mdmSolutions={selectedMdmSolutions}
-        selectedPlatformLabelId={selectedPlatformLabelId}
         selectedTeamId={currentTeamId}
         onCancel={() => {
           setShowMdmSolutionModal(false);
@@ -862,9 +626,9 @@ const DashboardPage = ({ router, location }: IDashboardProps): JSX.Element => {
       if (userTeams) {
         if (userTeams.length > 1 || isOnGlobalTeam) {
           return (
-            <TeamsDropdown
-              selectedTeamId={currentTeamId}
-              currentUserTeams={userTeams}
+            <FleetsDropdown
+              selectedFleetId={currentTeamId}
+              currentUserFleets={userTeams}
               onChange={handleTeamChange}
             />
           );
@@ -878,11 +642,109 @@ const DashboardPage = ({ router, location }: IDashboardProps): JSX.Element => {
     }
     return <h1>{config?.org_info.org_name}</h1>;
   };
+
+  const renderWelcomeCards = () =>
+    !isAnyTeamSelected &&
+    canEnrollGlobalHosts &&
+    hostSummaryData &&
+    hostSummaryData.totals_hosts_count < 2 ? (
+      <div className={`${baseClass}__section`}>
+        {WelcomeHostCard}
+        {LearnFleetCard}
+      </div>
+    ) : null;
+
+  // MDM's height follows its content (2-3 solutions is typical, Status has
+  // up to 6 rows), snapped up to whole grid rows. Its tab content can't simply
+  // be measured from the card, which stretches to the snapped height.
+  useEffect(() => {
+    const card = mdmRef.current?.firstElementChild as HTMLElement | null;
+    if (!card) return undefined;
+    const parts = () =>
+      card.querySelectorAll<HTMLElement>(
+        ":scope > div:first-child, .home-mdm > :not(.spinner)"
+      );
+    const measure = () => {
+      const { top } = card.getBoundingClientRect();
+      let contentBottom = 0;
+      parts().forEach((el) => {
+        contentBottom = Math.max(
+          contentBottom,
+          el.getBoundingClientRect().bottom - top
+        );
+      });
+      const paddingBottom = parseFloat(getComputedStyle(card).paddingBottom);
+      setMdmHeight(snapToGridRows(contentBottom + paddingBottom));
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(card);
+    parts().forEach((el) => observer.observe(el));
+    measure();
+    return () => observer.disconnect();
+  }, [showMdmCard, isMdmFetching]);
+
+  const showSoftware = shouldShowSoftwareCard({
+    isFetching: isSoftwareFetching,
+    hasResults: !!software?.software?.length,
+    showCard: showSoftwareCard,
+  });
+  const showActivity = !isAnyTeamSelected && !!isOnGlobalTeam;
+
+  const gridLayout = getDashboardGridLayout({
+    showExposure: !!isPremiumTier,
+    showSoftware,
+    showActivity,
+  });
+  const lastGridBand = Math.max(0, ...gridLayout.map((p) => p.band));
+
+  const gridCards: Record<DashboardGridCard, JSX.Element> = {
+    exposure: (
+      <Card paddingSize="xlarge" className={`${baseClass}__grid-card`}>
+        <ChartCard
+          metric="cve"
+          currentTeamId={teamIdForApi}
+          historicalDataEnabled={historicalDataEnabled}
+          historicalDataGloballyEnabled={historicalDataGloballyEnabled}
+          filterDefaults={
+            featuresConfig?.vulnerability_exposure_historical_reporting
+          }
+        />
+      </Card>
+    ),
+    software: SoftwareCard,
+    activity: ActivityFeedCard,
+    hostsEnrolled: (
+      <Card paddingSize="xlarge" className={`${baseClass}__grid-card`}>
+        {errorHosts ? (
+          <DataError verticalPaddingSize="pad-large" />
+        ) : (
+          <HostsEnrolledCard
+            counts={totalCounts}
+            totalHostCount={hostSummaryData?.totals_hosts_count || 0}
+            builtInLabels={labels}
+            currentTeamId={teamIdForApi}
+            router={router}
+          />
+        )}
+      </Card>
+    ),
+    hostsOnline: (
+      <Card paddingSize="xlarge" className={`${baseClass}__grid-card`}>
+        <ChartCard
+          metric="uptime"
+          currentTeamId={teamIdForApi}
+          historicalDataEnabled={historicalDataEnabled}
+          historicalDataGloballyEnabled={historicalDataGloballyEnabled}
+        />
+      </Card>
+    ),
+  };
+
   return !isRouteOk ? (
-    <Spinner />
+    <PageLoadingSpinner />
   ) : (
-    <MainContent className={baseClass}>
-      <div className={`${baseClass}__wrapper`}>
+    <MainContent className={baseClass} staggeredEntrance>
+      <>
         <div className={`${baseClass}__header`}>
           <div className={`${baseClass}__text`}>
             <div className={`${baseClass}__title`}>
@@ -890,37 +752,46 @@ const DashboardPage = ({ router, location }: IDashboardProps): JSX.Element => {
             </div>
           </div>
         </div>
-        <div className={`${baseClass}__platforms`}>
-          <span>Platform:&nbsp;</span>
-          <DropdownWrapper
-            name="platform-filter"
-            value={selectedPlatform || ""}
-            className={`${baseClass}__platform-filter`}
-            options={platformOptions}
-            onChange={(option: SingleValue<CustomOptionType>) => {
-              const selectedPlatformOption = PLATFORM_DROPDOWN_OPTIONS.find(
-                (platform) => platform.value === option?.value
-              );
-              router.push(
-                (selectedPlatformOption?.path || paths.DASHBOARD)
-                  .concat(location.search)
-                  .concat(location.hash || "")
-              );
-            }}
-          />
+        {renderWelcomeCards()}
+        <div className={`${baseClass}__grid`}>
+          {gridLayout.map(({ card, column, row, rowSpan, band }) => (
+            <div
+              key={card}
+              className={classnames(
+                `${baseClass}__grid-item`,
+                `${baseClass}__grid-item--enter-${band}-${
+                  column === "right" ? 1 : 0
+                }`
+              )}
+              style={
+                {
+                  "--grid-column": { full: "1 / -1", left: "1", right: "2" }[
+                    column
+                  ],
+                  "--grid-row": `${row} / span ${rowSpan}`,
+                } as React.CSSProperties
+              }
+            >
+              {gridCards[card]}
+            </div>
+          ))}
         </div>
-        <div className={`${baseClass}__host-sections`}>
-          <>
-            {isHostSummaryFetching ? (
-              <Card paddingSize="medium">
-                <Spinner includeContainer={false} verticalPadding="small" />
-              </Card>
-            ) : (
-              HostCountCards
+        {showMdmCard && (
+          <div
+            ref={mdmRef}
+            className={classnames(
+              `${baseClass}__mdm`,
+              `${baseClass}__grid-item--enter-${lastGridBand + 1}-0`
             )}
-          </>
-        </div>
-        {renderCards()}
+            style={
+              mdmHeight
+                ? ({ "--mdm-height": `${mdmHeight}px` } as React.CSSProperties)
+                : undefined
+            }
+          >
+            {MDMCard}
+          </div>
+        )}
         {showAddHostsModal && renderAddHostsModal()}
         {showMdmSolutionModal && renderMdmSolutionModal()}
         {showActivityFeedAutomationsModal && config && (
@@ -931,7 +802,7 @@ const DashboardPage = ({ router, location }: IDashboardProps): JSX.Element => {
             isUpdating={updatingActivityFeedAutomations}
           />
         )}
-      </div>
+      </>
     </MainContent>
   );
 };

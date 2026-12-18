@@ -1,15 +1,18 @@
-import React from "react";
-import { InjectedRouter } from "react-router";
-import { render, RenderOptions, RenderResult } from "@testing-library/react";
-import type { UserEvent } from "@testing-library/user-event/dist/types/setup/setup";
+import {
+  render,
+  RenderOptions,
+  RenderResult,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import type { UserEvent } from "@testing-library/user-event";
 import userEvent from "@testing-library/user-event";
+import { Location } from "history";
+import React from "react";
 import { QueryClient, QueryClientProvider } from "react-query";
+import { InjectedRouter } from "react-router";
 
 import { AppContext, IAppContext, initialState } from "context/app";
-import {
-  INotificationContext,
-  NotificationContext,
-} from "context/notification";
 import { IPolicyContext, PolicyContext } from "context/policy";
 import { IQueryContext, QueryContext } from "context/query";
 import { IRouterLocation } from "interfaces/routing";
@@ -48,7 +51,6 @@ interface IContextOptions {
   // DeepPartial allows inclusion of only fields needed for testing, even if such a partial type
   // is not acceptable in actual application code
   app?: DeepPartial<IAppContext>;
-  notification?: Partial<INotificationContext>;
   policy?: Partial<IPolicyContext>;
   query?: Partial<IQueryContext>;
 }
@@ -60,7 +62,6 @@ interface ICustomRenderOptions {
 
 const CONTEXT_PROVIDER_MAP = {
   app: AppContext,
-  notification: NotificationContext,
   policy: PolicyContext,
   query: QueryContext,
 };
@@ -68,7 +69,7 @@ const CONTEXT_PROVIDER_MAP = {
 type ContextProviderKeys = keyof typeof CONTEXT_PROVIDER_MAP;
 interface IWrapperComponentProps {
   client?: QueryClient;
-  value?: Partial<IAppContext> | Partial<INotificationContext>;
+  value?: Partial<IAppContext>;
 }
 
 const createWrapperComponent = (
@@ -92,7 +93,15 @@ type RenderResultWithUser = RenderResult & { user: UserEvent };
 const addQueryProviderWrapper = (
   CustomWrapperComponent: ({ children }: IChildrenProp) => JSX.Element
 ) => {
-  const client = new QueryClient();
+  const client = new QueryClient({
+    defaultOptions: {
+      queries: {
+        retry: false, // important: no automatic retries in tests
+        cacheTime: 0, // optional but makes behavior deterministic
+      },
+    },
+  });
+
   CustomWrapperComponent = createWrapperComponent(
     CustomWrapperComponent,
     QueryClientProvider,
@@ -181,7 +190,20 @@ export const createMockRouter = (overrides?: Partial<InjectedRouter>) => {
   };
 };
 
-export const createMockLocation = (
+export const createMockLocation = (overrides?: Partial<Location>): Location => {
+  return {
+    pathname: "/",
+    search: "",
+    hash: "",
+    query: {},
+    state: undefined,
+    action: "POP",
+    key: "",
+    ...overrides,
+  };
+};
+
+export const createMockLocationExperimental = (
   overrides?: Partial<IRouterLocation>
 ): IRouterLocation => {
   // Default values for the location object
@@ -211,4 +233,55 @@ export const getFutureDate = (days: number) => {
   const targetDate = new Date();
   targetDate.setDate(targetDate.getDate() + days);
   return targetDate.toISOString();
+};
+
+// Fleet's Modal renders no dialog role, so testing-library's byRole query cannot reach it. Scope by the shared modal
+// container class instead. Tests open one modal at a time, so a single match is the whole contract.
+const MODAL_CONTAINER_SELECTOR = ".modal__modal_container";
+
+/**
+ * Waits for a modal to open and returns its container, for scoping queries with `within`.
+ */
+export const getOpenModal = (): Promise<HTMLElement> =>
+  waitFor(() => {
+    const modal = document.querySelector<HTMLElement>(MODAL_CONTAINER_SELECTOR);
+    if (!modal) {
+      throw new Error("Modal not yet rendered");
+    }
+    return modal;
+  });
+
+/**
+ * Returns the open modal's container, or null when none is open. Use to assert a modal has closed — going through this
+ * rather than querying the class directly keeps such assertions from passing vacuously if the container class changes.
+ */
+export const queryOpenModal = (): HTMLElement | null =>
+  document.querySelector(MODAL_CONTAINER_SELECTOR);
+
+export const waitForLoadingToFinish = async (container: HTMLElement) => {
+  await waitFor(() => {
+    expect(container.querySelector(".loading-overlay")).not.toBeInTheDocument();
+  });
+};
+
+/**
+ * jsdom has no layout, so truncated table text never measures as truncated. This makes every text box narrower than its
+ * content. Undo it with `jest.restoreAllMocks()`.
+ */
+export const mockTruncatedTextLayout = () => {
+  jest.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(352);
+  jest.spyOn(Element.prototype, "scrollWidth", "get").mockReturnValue(1000);
+};
+
+/** Hovers truncated table text and expects its tooltip to show the full text. */
+export const expectTruncationTooltip = async (
+  user: Pick<UserEvent, "hover">,
+  text: string
+) => {
+  await user.hover(
+    await screen.findByText(text, {
+      selector: ".data-table__tooltip-truncated-text",
+    })
+  );
+  expect(await screen.findByRole("tooltip")).toHaveTextContent(text);
 };

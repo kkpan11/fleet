@@ -21,6 +21,8 @@ const (
 	DesktopTokenFileName = "identifier"
 	// OrbitNodeKeyFileName is the filename on disk where we write the orbit node key to
 	OrbitNodeKeyFileName = "secret-orbit-node-key.txt"
+	// HardwareUUIDFileName is the filename on disk where we store the hardware UUID for migration detection
+	HardwareUUIDFileName = "hardware-uuid.txt"
 	// OrbitEnrollMaxRetries is the max number of retries when doing an enroll request.
 	// We set it to 6 to allow the retry backoff to take effect.
 	OrbitEnrollMaxRetries = 6
@@ -36,6 +38,27 @@ const (
 	// SystemServiceName is the name of Orbit system service
 	// The service name is used by the OS service management framework
 	SystemServiceName = "Fleet osquery"
+	// AgentDisplayName is the name end users see for the agent: the Windows Task Manager and Installed apps names.
+	AgentDisplayName = "Fleet"
+	// AgentLinuxProcessName is the agent's process name on Linux, lowercase like other Linux process names.
+	AgentLinuxProcessName = "fleet"
+	// AgentPublisher is the Manufacturer of fleetd's MSI and the company name of its Windows executables. Installed apps
+	// shows it as the publisher, which tells fleetd's "Fleet" entry apart from other apps with that name.
+	AgentPublisher = "Fleet Device Management (fleetdm.com)"
+	// WindowsMSIUpgradeCode is the UpgradeCode of fleetd's MSI. Windows Installer finds the installed fleetd by it.
+	WindowsMSIUpgradeCode = "B681CB20-107E-428A-9B14-2D3C1AFED244"
+	// WindowsZeroTouchResetMarker is in the answer file fleetd keeps for a zero-touch reset, so only that one is ever replaced or
+	// removed.
+	WindowsZeroTouchResetMarker = "Written by fleetd for Windows zero-touch after a reset."
+	// WindowsZeroTouchResetService is the service a zero-touch reset creates to install fleetd at boot, until it succeeds.
+	WindowsZeroTouchResetService = "ZTInstall"
+	// WindowsCredentialProviderCLSID is the COM class of the credential provider and filter that Windows zero-touch setup
+	// registers. fleetd's uninstall unregisters it too: left registered without fleetd, it keeps the sign-in screen locked.
+	WindowsCredentialProviderCLSID = "{1432F3C6-8A31-4495-B9CB-18FF99EBC971}" //nolint:gosec // G101 false positive: a class ID
+	// WindowsSignInViewAccountName is the hidden local account that shows the sign-in page at the Windows sign-in screen
+	// during zero-touch setup. Its comment marks it as fleetd's: fleetd and its uninstall leave other accounts alone.
+	WindowsSignInViewAccountName    = "_fleetsignin"
+	WindowsSignInViewAccountComment = "Fleet: shows the sign-in page at the Windows sign-in screen during setup"
 	// FleetTLSClientCertificateFileName is the name of the TLS client certificate file
 	// used when connecting to the Fleet server.
 	FleetTLSClientCertificateFileName = "fleet_client.crt"
@@ -75,4 +98,16 @@ const (
 	DesktopTUFTargetName = "desktop"
 	// FleetURLFileName is the file where Fleet URL is stored after being read from Apple config profile.
 	FleetURLFileName = "fleet_url.txt"
+
+	// SetupExperienceComplete is a file created when Linux (and soon Windows) completes setup experience
+	SetupExperienceFilename = "setup_experience.json"
+
+	FleetHTTPSignatureCertificateFileName = "host_identity.crt"
+	// FleetHTTPSignatureTPMKeyFileName is the filename for the TPM key used for HTTP signature authentication
+	FleetHTTPSignatureTPMKeyFileName = "host_identity_tpm.pem"
+	// FleetHTTPSignatureTPMKeyBackupFileName is the filename for the backup of the TPM key during renewal
+	FleetHTTPSignatureTPMKeyBackupFileName = "host_identity_tpm.old.pem"
+
+	// UnusedFlagKeyword is used by the MSI builder and installer to populate parameters, which cannot be empty.
+	UnusedFlagKeyword = "dummy"
 )

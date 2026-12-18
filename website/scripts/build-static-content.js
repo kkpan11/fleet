@@ -9,31 +9,38 @@ module.exports = {
 
   inputs: {
     dry: { type: 'boolean', description: 'Whether to make this a dry run.  (.sailsrc file will not be overwritten.  HTML files will not be generated.)' },
+    getRealTimestamps: {type: 'boolean', description: 'Whether or not to use git log to build real lastModifiedAt timestamps.', defaultsTo: true},
     githubAccessToken: { type: 'string', description: 'If provided, A GitHub token will be used to authenticate requests to the GitHub API'},
   },
 
 
-  fn: async function ({ dry, githubAccessToken }) {
+  fn: async function ({ dry, githubAccessToken, getRealTimestamps }) {
     let path = require('path');
     let YAML = require('yaml');
     let util = require('util');
+    let { marked } = require('marked');
     // FUTURE: If we ever need to gather source files from other places or branches, etc, see git history of this file circa 2021-05-19 for an example of a different strategy we might use to do that.
     let topLvlRepoPath = path.resolve(sails.config.appPath, '../');
 
     // The data we're compiling will get built into this dictionary and then written on top of the .sailsrc file.
     let builtStaticContent = {};
     let rootRelativeUrlPathsSeen = [];
-    let baseHeadersForGithubRequests;
+    let baseHeadersForGithubRequests = {
+      'User-Agent': 'Fleet-Standard-Query-Library',
+      'Accept': 'application/vnd.github.v3+json',
+    };
 
-    if(githubAccessToken) {// If a github token was provided, set headers for requests to GitHub.
-      baseHeadersForGithubRequests = {
-        'User-Agent': 'Fleet-Standard-Query-Library',
-        'Accept': 'application/vnd.github.v3+json',
-        'Authorization': `token ${githubAccessToken}`,
-      };
+    if(githubAccessToken) {// If a github token was provided, Add an authorization header for requests to GitHub.
+      baseHeadersForGithubRequests['Authorization'] = `token ${githubAccessToken}`;
     } else {
-      sails.log('Skipping GitHub API requests for contributer profiles and ritual validation.\nNOTE: The contributors in the standard query library will be populated with fake data.\nTo see how the standard query library will look on fleetdm.com, pass a GitHub access token into this script with the `--githubAccessToken={YOUR_GITHUB_ACCESS_TOKEN}` flag. \n Note: This script can take up to 30s to run.');
+      sails.log('Skipping GitHub API requests for contributer profiles and ritual validation.\nNOTE: The contributors in the standard query library will be populated with fake data.\nTo see how the standard query library will look on fleetdm.com, pass a GitHub access token into this script with the `--githubAccessToken={YOUR_GITHUB_ACCESS_TOKEN}` flag.');
     }//ﬁ
+
+    if(!getRealTimestamps) {
+      sails.log(`Skipping building real lastModifiedAt timestamps. To see when a file was last updated on your local server, run this script without the --getRealTimestamps flag.`);
+    } else {
+      sails.log(`Note: This script can take over 30s to run.`);
+    }
 
     await sails.helpers.flow.simultaneously([
       async()=>{// Parse queries.yml library (Informational queries and host vital queries) from YAML and prepare to bake them into the Sails app's configuration.
@@ -197,7 +204,6 @@ module.exports = {
           let lineNumberForEdittingThisQuery = linesInYamlFile.indexOf(lineWithTheQueriesNameKey);
           query.lineNumberInYaml = lineNumberForEdittingThisQuery; // Set the line number for edits.
 
-
           query.slug = _.kebabCase(query.name);// « unique slug to use for routing to this query's detail page
           // Remove the platform name from query names. This allows us to keep queries at their existing URLs while hiding them in the UI.
           query.name = query.name.replace(/\s\(macOS\)|\(Windows\)|\(Linux\)$/, '');
@@ -350,8 +356,9 @@ module.exports = {
               .split(/\//).map((fileOrFolderName) => fileOrFolderName.toLowerCase().replace(/\s+/g, '-')).join('/')
             );
 
-            // If this page is in the docs/contributing/ folder, skip it.
-            if(sectionRepoPath === 'docs/' && _.startsWith(pageUnextensionedUnwhitespacedLowercasedRelPath, 'contributing/')){
+            // Only build markdown pages from the Get started, Configuration, Deploy, and API subfolders.
+            let subfolderName = pageRelSourcePath.split('/')[0];
+            if(sectionRepoPath === 'docs/' && !['Get started', 'Deploy', 'API', 'Configuration'].includes(subfolderName)){
               continue;
             }
             // Skip pages in folders starting with an underscore character.
@@ -397,7 +404,6 @@ module.exports = {
               // Compile markdown to HTML.
               // > This includes build-time enablement of:
               // >  • syntax highlighting
-              // >  • data type bubbles
               // >  • transforming relative markdown links to their fleetdm.com equivalents
               // >
               // > For more info about how these additional features work, see: https://github.com/fleetdm/fleet/issues/706#issuecomment-884622252
@@ -415,8 +421,8 @@ module.exports = {
                 throw new Error(`A Markdown file (${pageSourcePath}) contains an HTML comment directly after a list that will cause rendering issues when converted to HTML. To resolve this error, add a blank newline before the start of the HTML comment in this file.`);
               }
               // Look for anything outside of code blocks in markdown content that could be interpreted as a Vue template when converted to HTML (e.g. {{ foo }}). If any are found, throw an error.
-              if (mdString.match(/(?<!```.*)(?<!`){{([^}]+)}}(?!`)/gis)) {
-                throw new Error(`A Markdown file (${pageSourcePath}) contains a Vue template (${mdString.match(/(?<!```.*)(?<!`){{([^}]+)}}(?!`)/gis)[0]}) that will cause client-side JavaScript errors when converted to HTML. To resolve this error, change or remove the double curly brackets in this file.`);
+              if (mdString.replace(/(`+)[\s\S]*?\1/g, '').match(/{{([^}]+)}}/)) {
+                throw new Error(`A Markdown file (${pageSourcePath}) contains a Vue template (${mdString.replace(/(`+)[\s\S]*?\1/g, '').match(/{{([^}]+)}}/)[0]}) that will cause client-side JavaScript errors when converted to HTML. To resolve this error, change or remove the double curly brackets in this file.`);
               }
 
               mdString = mdString.replace(/(<call-to-action[\s\S]+[^>\n+])\n+(>)/g, '$1$2'); // « Removes any newlines that might exist before the closing `>` when the <call-to-action> compontent is added to markdown files.
@@ -426,7 +432,22 @@ module.exports = {
               if(htmlString.match(/(&#96;){3,4}[\s\S]+(&#96;){3}/g)){
                 throw new Error('The compiled markdown has a codeblock (\`\`\`) nested inside of another codeblock (\`\`\`\`) at '+pageSourcePath+'. To resolve this error, remove the codeblock nested inside another codeblock from this file.');
               }
-              htmlString = htmlString.replace(/\(\(([^())]*)\)\)/g, '<bubble type="$1" class="colors"><span is="bubble-heart"></span></bubble>');// « Replace ((bubble))s with HTML. For more background, see https://github.com/fleetdm/fleet/issues/706#issuecomment-884622252
+              htmlString = htmlString.replace(
+                /(<code(?:\s[^>]*)?>[\s\S]*?<\/code>)|\(\(([^()]*)\)\)/g,
+                (match, codeBlock, bubbleContent) => {
+                  if (codeBlock) {
+                    // ignore content inside of <code> elements.
+                    return codeBlock;
+                  } else {
+                    let sanitizedType = bubbleContent.trim().replace(/["'`]/g, '');
+                    if (!sanitizedType) {
+                      return match; // ignore bubbles with no text
+                    } else {
+                      return `<bubble type="${sanitizedType}" class="colors"></bubble>`;
+                    }
+                  }
+                }
+              );// « Replace ((bubble))s (outside of code blocks) with HTML. For more background, see https://github.com/fleetdm/fleet/issues/706#issuecomment-884622252
               htmlString = htmlString.replace(/(href="(\.\/[^"]+|\.\.\/[^"]+)")/g, (hrefString)=>{// « Modify path-relative links like `./…` and `../…` to make them absolute.  (See https://github.com/fleetdm/fleet/issues/706#issuecomment-884641081 for more background)
                 let oldRelPath = hrefString.match(/href="(\.\/[^"]+|\.\.\/[^"]+)"/)[1];
                 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
@@ -480,6 +501,23 @@ module.exports = {
 
               });//∞
 
+              // Rewrite YouTube embed src URLs to the privacy-enhanced (no-cookie) host so the embedded player doesn't set tracking cookies until the visitor presses play.
+              // This allows us to show embedded youtube videos to users who don't consent to the cookie banner on the website.
+              htmlString = htmlString.replace(/(src="https?:\/\/(?:www\.)?youtube\.com\/embed\/[^"]*")/g, (srcString) => {
+                return srcString.replace(/https?:\/\/(?:www\.)?youtube\.com\/embed\/([^"]*)/, 'https://www.youtube-nocookie.com/embed/$1');
+              });//∞
+
+              // Replace embedded content with the <embedded-content> component, which only loads the iframe if the visitor consented to cookies or chooses to load it.
+              // > An <iframe> in the page's HTML would start loading before any client-side code could check for consent.
+              htmlString = htmlString.replace(/<div purpose="embedded-content">\s*<iframe\s([^>]*)>\s*<\/iframe>\s*<\/div>/g, (embeddedContentHtml, iframeAttributes) => {
+                let iframeSrc = iframeAttributes.match(/(?:^|\s)src="([^"]*)"/);
+                if (!iframeSrc) {
+                  return embeddedContentHtml;
+                }
+                let iframeTitle = iframeAttributes.match(/(?:^|\s)title="([^"]*)"/);
+                return `<embedded-content src="${iframeSrc[1]}"${iframeTitle ? ` title="${iframeTitle[1]}"` : ''}></embedded-content>`;
+              });//∞
+
               // Modify images in the /articles folder
               if (sectionRepoPath === 'articles/') {
                 // modifying relative links e.g. `../website/assets/images/articles/foo-200x300@2x.png`
@@ -488,8 +526,11 @@ module.exports = {
                   let referencedPageSourcePath = path.resolve(path.join(topLvlRepoPath, sectionRepoPath, pageRelSourcePath), '../', oldRelPath);
                   // If the relative link goes to the image is in the website's assets folder (`website/assets/`) we'll modify the relative link
                   // to work on fleetdm.com e.g. ('../website/assets/images/articles/foo-300x900@2x.png' -> '/images/articles/foo-200x300@2x.png')
-                  let isWebsiteAsset = referencedPageSourcePath.match(/(?<=\/website\/assets)(\/images\/(.+))/g)[0];
+                  let isWebsiteAsset = referencedPageSourcePath.match(/(?<=\/website\/assets)(\/images\/(.+))/g) ? referencedPageSourcePath.match(/(?<=\/website\/assets)(\/images\/(.+))/g)[0] : undefined;
                   if(isWebsiteAsset) {
+                    if(!isWebsiteAsset.match(/\d+x\d+@2x.+/)){
+                      throw new Error(`Failed compiling markdown content. An article page references an image (${isWebsiteAsset}) that does not follow the website's image naming conventions. Please update the filename and reference to the image in "${path.join(topLvlRepoPath, pageSourcePath)}" to include the CSS dimensions of the image (pixel dimensions * 0.5 postfixed with "@2x" e.g., a 400x600 pixel image should be postfixed with "-200x300@2x.png") and try running this script again. Read more about the website's image naming conventions here: https://fleetdm.com/handbook/company/communications#export-an-image-for-fleetdm-com`);
+                    }
                     return '="'+isWebsiteAsset+'"';
                   } else {
                     // If the relative link doesn't go to the `website/assets/` folder, we'll throw an error.
@@ -535,9 +576,19 @@ module.exports = {
               // > This works because HTML in Markdown files is added as-is, while any <meta> tags in codeblocks would have their brackets replaced with HTML entities when they are converted to HTML.
               let embeddedMetadata = {};
               try {
-                for (let tag of (htmlString.match(/<meta[^>]*>/igm)||[])) {
-                  let name = tag.match(/name="([^">]+)"/i)[1];
-                  let value = tag.match(/value="([^">]+)"/i)[1];
+                for (let tag of (htmlString.match(/<meta[^>]*>/igm))||[]) {
+                  let name = tag.match(/name="([^">]+)"/i);
+                  if(!name || !name[1]){
+                    throw new Error(`A <meta> tag is misssing a name attribute. To resolve, Make sure all <meta> tags have a name attribute and try running this script again`);
+                  } else {
+                    name = name[1];
+                  }
+                  let value = tag.match(/value="([^">]+)"/i);
+                  if(!value || !value[1]) {
+                    throw new Error(`A <meta> tag (<meta name="${name}">) is misssing a value attribute. To resolve, add a value attribute to this <meta> tag and try running this script again`);
+                  } else {
+                    value = value[1];
+                  }
                   embeddedMetadata[name] = value;
                 }//∞
               } catch (err) {
@@ -547,30 +598,16 @@ module.exports = {
                 sails.log.silly(`Parsed ${Object.keys(embeddedMetadata).length} <meta> tags:`, embeddedMetadata);
               }//ﬁ
 
-              // Get last modified timestamp using git, and represent it as a JS timestamp.
-              let lastModifiedAt;
-              if(!githubAccessToken) {
-                lastModifiedAt = Date.now();
-              } else if(process.env.GITHUB_REF_NAME && process.env.GITHUB_REF_NAME === 'main') {// Only add lastModifiedAt timestamps if this test is running on the main branch
-                let responseData = await sails.helpers.http.get.with({// [?]: https://docs.github.com/en/rest/commits/commits?apiVersion=2022-11-28#list-commits
-                  url: 'https://api.github.com/repos/fleetdm/fleet/commits',
-                  data: {
-                    path: path.join(sectionRepoPath, pageRelSourcePath),
-                    page: 1,
-                    per_page: 1,//eslint-disable-line camelcase
-                  },
-                  headers: baseHeadersForGithubRequests,
-                }).intercept((err)=>{
-                  return new Error(`When getting the commit history for ${path.join(sectionRepoPath, pageRelSourcePath)} to get a lastModifiedAt timestamp, an error occured.`, err);
-                });
-                // The value we'll use for the lastModifiedAt timestamp will be date value of the `commiter` property of the `commit` we got in the API response from github.
-                let mostRecentCommitToThisFile = responseData[0];
-                if(!mostRecentCommitToThisFile.commit || !mostRecentCommitToThisFile.commit.committer) {
-                  // Throw an error if the the response from GitHub is missing a commit or commiter.
-                  throw new Error(`When getting the commit history for ${path.join(sectionRepoPath, pageRelSourcePath)} to get a lastModifiedAt timestamp, the response from the GitHub API did not include information about the most recent commit. Response from GitHub: ${util.inspect(responseData, {depth:null})}`);
-                }
-                lastModifiedAt = (new Date(mostRecentCommitToThisFile.commit.committer.date)).getTime(); // Convert the UTC timestamp from GitHub to a JS timestamp.
+              let lastModifiedAt = 0;
+              if(getRealTimestamps) {
+                // Get last modified timestamp using git, and represent it as a JS timestamp.
+                // > Inspired by https://github.com/uncletammy/doc-templater/blob/2969726b598b39aa78648c5379e4d9503b65685e/lib/compile-markdown-tree-from-remote-git-repo.js#L265-L273
+                lastModifiedAt = (new Date((await sails.helpers.process.executeCommand.with({
+                  command: `git log -1 --format="%ai" '${path.relative(topLvlRepoPath, pageSourcePath)}'`,
+                  dir: topLvlRepoPath,
+                })).stdout)).getTime();
               }
+
 
               // Determine display title (human-readable title) to use for this page.
               let pageTitle;
@@ -648,7 +685,7 @@ module.exports = {
                   throw new Error(`Failed compiling markdown content: An article page is missing a category meta tag (<meta name="category" value="guides">) at "${path.join(topLvlRepoPath, pageSourcePath)}".  To resolve, add a meta tag with the category of the article`);
                 } else {
                   // Throwing an error if the article has an invalid category.
-                  let validArticleCategories = ['deploy', 'security', 'engineering', 'success stories', 'announcements', 'guides', 'releases', 'podcasts', 'report' ];
+                  let validArticleCategories = ['deploy', 'articles', 'security', 'engineering', 'announcements', 'guides', 'releases', 'podcasts', 'report', 'case study', 'comparison', 'whitepaper', 'webinar', 'newsletter', 'industry news' ];
                   if(!validArticleCategories.includes(embeddedMetadata.category)) {
                     throw new Error(`Failed compiling markdown content: An article page has an invalid category meta tag (<meta name="category" value="${embeddedMetadata.category}">) at "${path.join(topLvlRepoPath, pageSourcePath)}". To resolve, change the meta tag to a valid category, one of: ${validArticleCategories}`);
                   }
@@ -670,6 +707,9 @@ module.exports = {
                       throw new Error(`Failed compiling markdown content: An article page has an invalid articleImageUrl meta tag (<meta name="articleImageUrl" value="${embeddedMetadata.articleImageUrl}">) at "${path.join(topLvlRepoPath, pageSourcePath)}".  To resolve, change the value of the meta tag to be an image that will be hosted on fleetdm.com`);
                     }
                   } else if(inWebsiteAssetFolder) { // If the `articleImageUrl` value is a relative link to the `website/assets/` folder, we'll modify the value to link directly to that folder.
+                    if(!embeddedMetadata.articleImageUrl.match(/\d+x\d+@2x.+/)){
+                      throw new Error(`Failed compiling markdown content. An article page has a articleImageUrl meta tag value that does not follow the website's image naming conventions. Please update the image's filename and articleImageUrl value in "${path.join(topLvlRepoPath, pageSourcePath)}" to include the CSS dimensions of the image (pixel dimensions * 0.5 postfixed with "@2x" e.g., a 400x600 pixel image should be postfixed with "-200x300@2x.png") and try running this script again. Read more about the website's image naming conventions here: https://fleetdm.com/handbook/company/communications#export-an-image-for-fleetdm-com`);
+                    }
                     embeddedMetadata.articleImageUrl = embeddedMetadata.articleImageUrl.replace(/^\.\.\/website\/assets/g, '');
                   } else { // If the value is not a url and the relative link does not go to the 'website/assets/' folder, we'll throw an error.
                     throw new Error(`Failed compiling markdown content: An article page has an invalid articleImageUrl meta tag (<meta name="articleImageUrl" value="${embeddedMetadata.articleImageUrl}">) at "${path.join(topLvlRepoPath, pageSourcePath)}".  To resolve, change the value of the meta tag to be a URL or repo relative link to an image in the 'website/assets/images' folder`);
@@ -679,19 +719,89 @@ module.exports = {
                   // Throwing an error if the article's description meta tag value is over 150 characters long
                   throw new Error(`Failed compiling markdown content: An article page has an invalid description meta tag (<meta name="description" value="${embeddedMetadata.description}">) at "${path.join(topLvlRepoPath, pageSourcePath)}".  To resolve, make sure the value of the meta description is less than 150 characters long.`);
                 }
-                if(embeddedMetadata.showOnTestimonialsPageWithEmoji){
-                  // Throw an error if a showOnTestimonialsPageWithEmoji value is not one of: 🥀, 🔌, 🚪, or 🪟.
-                  if(!['🥀', '🔌', '🚪', '🪟'].includes(embeddedMetadata.showOnTestimonialsPageWithEmoji)){
-                    throw new Error(`Failed compiling markdown content: An article page has an invalid showOnTestimonialsPageWithEmoji meta tag (<meta name="showOnTestimonialsPageWithEmoji" value="${embeddedMetadata.articleImageUrl}">) at "${path.join(topLvlRepoPath, pageSourcePath)}".  To resolve, change the value of the meta tag to be one of 🥀, 🔌, 🚪, or 🪟 and try running this script again.`);
+                if(embeddedMetadata.category === 'case study') {
+                  // If a case study article does not have a `useBasicArticleTemplate` meta tag, check to see if has the meta tags required to use the case study speciifc template page.
+                  if(typeof embeddedMetadata.useBasicArticleTemplate === 'undefined') {
+                    // Note: Case study articles use a page template that requires additional meta tags.
+                    if(!embeddedMetadata.summaryChallenge){
+                      throw new Error(`Failed compiling markdown content: A case study article is missing a "summaryChallenge" meta tag at ${path.join(topLvlRepoPath, pageSourcePath)}. To resolve, add a summaryChallenge meta tag and try running this script again. Note: you can add a "useBasicArticleTemplate" meta tag (e.g., <meta name="useBasicArticleTemplate" value="true"> to remove this requirement and display this article using the standard article template.`);
+                    }
+
+                    if(!embeddedMetadata.summarySolution){
+                      throw new Error(`Failed compiling markdown content: A case study article is missing a "summarySolution" meta tag at ${path.join(topLvlRepoPath, pageSourcePath)}. To resolve, add a summarySolution meta tag and try running this script again. Note: you can add a "useBasicArticleTemplate" meta tag (e.g., <meta name="useBasicArticleTemplate" value="true"> to remove this requirement and display this article using the standard article template.`);
+                    }
+
+                    if(!embeddedMetadata.summaryKeyResults){
+                      throw new Error(`Failed compiling markdown content: A case study article is missing a "summaryKeyResults" meta tag at ${path.join(topLvlRepoPath, pageSourcePath)}. To resolve, add a summaryKeyResults meta tag and try running this script again. Note: you can add a "useBasicArticleTemplate" meta tag (e.g., <meta name="useBasicArticleTemplate" value="true"> to remove this requirement and display this article using the standard article template.`);
+                    } else if(embeddedMetadata.summaryKeyResults.split(';').length === 1) {
+                      // Make sure that summaryKeyResults meta tag values are semicolon-separated lists.
+                      throw new Error(`Failed compiling markdown content: A case study article has an invalid "summaryKeyResults" meta tag value at ${path.join(topLvlRepoPath, pageSourcePath)}. To resolve, change the summaryKeyResults meta tag value to be a list of results separated by semi-colons (e.g., "Cut endpoint maintenance effort by 50%; Reduced licensing costs by 21%;") and try running this script again. Note: you can add a "useBasicArticleTemplate" meta tag (e.g., <meta name="useBasicArticleTemplate" value="true"> to remove this requirement and display this article using the standard article template.`);
+                    }
+
+                    // If a companyLogoFilename meta tag is provided, make sure the image exists in the website/assets/images folder.
+                    if(embeddedMetadata.companyLogoFilename) {
+                      let companyLogoImageExists = await sails.helpers.fs.exists(path.join(topLvlRepoPath, 'website/assets/images/'+embeddedMetadata.companyLogoFilename));
+                      if(!companyLogoImageExists){
+                        throw new Error(`Failed compiling markdown content: A case study article (${path.join(topLvlRepoPath, pageSourcePath)}) has a "companyLogoFilename" meta tag value that references an image that is not in the website/assets/images folder (${path.join(topLvlRepoPath, 'website/assets/images/'+embeddedMetadata.companyLogoFilename)}). Was it moved?`);
+                      }
+                    }
+
+                    if(embeddedMetadata.quoteContent) {
+                      // If a quoteContent meta tag is provided, make sure that the article has quoteAuthorName, quoteAuthorJobTitle, and quoteAuthorImageFilename meta tags.
+                      if(!embeddedMetadata.quoteAuthorName) {
+                        throw new Error(`Failed compiling markdown content: A case study article is missing a "quoteAuthorName" meta tag at ${path.join(topLvlRepoPath, pageSourcePath)}. To resolve, add a quoteAuthorName meta tag and try running this script again.`);
+                      }
+
+                      if(!embeddedMetadata.quoteAuthorJobTitle) {
+                        throw new Error(`Failed compiling markdown content: A case study article is missing a "quoteAuthorJobTitle" meta tag at ${path.join(topLvlRepoPath, pageSourcePath)}. To resolve, add a quoteAuthorJobTitle meta tag and try running this script again.`);
+                      }
+
+                      if(!embeddedMetadata.quoteAuthorImageFilename) {
+                        throw new Error(`Failed compiling markdown content: A case study article is missing a "quoteAuthorImageFilename" meta tag at ${path.join(topLvlRepoPath, pageSourcePath)}. To resolve, add a quoteAuthorImageFilename meta tag and try running this script again.`);
+                      } else {
+                        // If a quoteAuthorImageFilename meta tag is provided, make sure the file exists.
+                        let quoteAuthorImageExists = await sails.helpers.fs.exists(path.join(topLvlRepoPath, 'website/assets/images/'+embeddedMetadata.quoteAuthorImageFilename));
+                        if(!quoteAuthorImageExists){
+                          throw new Error(`Failed compiling markdown content: A case study article (${path.join(topLvlRepoPath, pageSourcePath)}) has a "quoteAuthorImageFilename" meta tag value that references an image that is not in the website/assets/images folder (${path.join(topLvlRepoPath, 'website/assets/images/'+embeddedMetadata.quoteAuthorImageFilename)}). Was it moved?`);
+                        }
+                      }
+                    }
+                  } else {
+                    if(!embeddedMetadata.cardTitleForCustomersPage) {
+                      throw new Error(`Failed compiling markdown content: A case study article is missing a "cardTitleForCustomersPage" meta tag at "${path.join(topLvlRepoPath, pageSourcePath)}". To resolve, add a "cardTitleForCustomersPage" meta tag with the title of this article when it is linked to from the /customers page. (e.g., "AI security company")`);
+                    }
                   }
                 }
-                // For article pages, we'll attach the category to the `rootRelativeUrlPath`.
-                // If the article is categorized as 'product' we'll replace the category with 'use-cases', or if it is categorized as 'success story' we'll replace it with 'device-management'
-                rootRelativeUrlPath = (
-                  '/' +
-                  (encodeURIComponent(embeddedMetadata.category === 'success stories' ? 'success-stories' : embeddedMetadata.category === 'security' ? 'securing' : embeddedMetadata.category)) + '/' +
-                  (pageUnextensionedUnwhitespacedLowercasedRelPath.split(/\//).map((fileOrFolderName) => encodeURIComponent(fileOrFolderName.replace(/^[0-9]+[\-]+/,'').replace(/\./g, '-'))).join('/'))
-                );
+                // If this is a whitepaper article, we'll check to make sure it has a whitepaperFilename and TODO metatags
+                if(embeddedMetadata.category === 'whitepaper') {
+                  if(!embeddedMetadata.whitepaperFilename){
+                    throw new Error(`Failed compiling markdown content: A whitepaper article is missing a 'whitepaperFilename' meta tag at ${path.join(topLvlRepoPath, pageSourcePath)}. To resolve, add a whitepaperFilename meta tag with a value that is the filename of a PDF whitepaper in the website/assets/pdf folder and try running this script again.`);
+                  } else {
+                    let whitePaperPdfExists = await sails.helpers.fs.exists(path.join(topLvlRepoPath, 'website/assets/pdfs/'+embeddedMetadata.whitepaperFilename));
+                    if(!whitePaperPdfExists){
+                      throw new Error(`Failed compiling markdown content: A whitepaper article (${path.join(topLvlRepoPath, pageSourcePath)}) has a "whitepaperFilename" meta tag value that references a PDF that is not in the website/assets/pdfs folder (${path.join(topLvlRepoPath, 'website/assets/pdfs/'+embeddedMetadata.whitepaperFilename)}). Was it moved?`);
+                    }
+                  }
+                }
+                // If this is a comparison article, we will require a different set of meta tags and will determine the URL of the page using the articleSlugInCategory meta tag.
+                if(embeddedMetadata.category === 'comparison') {
+                  if(!embeddedMetadata.articleSlugInCategory){
+                    throw new Error(`Failed compiling markdown content: A comparison article is missing a "articleSlugInCategory" meta tag at ${path.join(topLvlRepoPath, pageSourcePath)}. To resolve, add a articleSlugInCategory meta tag and try running this script again.`);
+                  }
+
+                  if(!embeddedMetadata.introductionTextBlockOne){
+                    throw new Error(`Failed compiling markdown content: A comparison article is missing a "introductionTextBlockOne" meta tag at ${path.join(topLvlRepoPath, pageSourcePath)}. To resolve, add a introductionTextBlockOne meta tag and try running this script again.`);
+                  }
+                  rootRelativeUrlPath = ('/' +(encodeURIComponent('compare') + '/' + encodeURIComponent(embeddedMetadata.articleSlugInCategory)));
+                } else {
+
+                  // For article pages, we'll attach the category to the `rootRelativeUrlPath`.
+                  rootRelativeUrlPath = (
+                    '/' +
+                    (encodeURIComponent(embeddedMetadata.category === 'security' ? 'securing' : embeddedMetadata.category === 'whitepaper' ? 'whitepapers' : embeddedMetadata.category === 'webinar' ? 'webinars' : embeddedMetadata.category === 'case study' ? 'case-study' : embeddedMetadata.category === 'newsletter' ? 'newsletters' : embeddedMetadata.category === 'industry news' ? 'industry-news' : embeddedMetadata.category)) + '/' +
+                    (pageUnextensionedUnwhitespacedLowercasedRelPath.split(/\//).map((fileOrFolderName) => encodeURIComponent(fileOrFolderName.replace(/^[0-9]+[\-]+/,'').replace(/\./g, '-'))).join('/'))
+                  );
+                }
               }
 
               // Assert uniqueness of URL paths.
@@ -741,30 +851,15 @@ module.exports = {
         builtStaticContent.openPositions = [];// This will be passed into a component on the company handbook page to render a list of open positions.
         let RELATIVE_PATH_TO_OPEN_POSITIONS_YML_IN_FLEET_REPO = 'handbook/company/open-positions.yml';
 
-        // Get last modified timestamp using git, and represent it as a JS timestamp.
-        let lastModifiedAt;
-        if(!githubAccessToken) {
-          lastModifiedAt = Date.now();
-        } else {
-          // If we're including a lastModifiedAt value for schema tables, we'll send a request to the GitHub API to get a timestamp of when the last commit
-          let responseData = await sails.helpers.http.get.with({// [?]: https://docs.github.com/en/rest/commits/commits?apiVersion=2022-11-28#list-commits
-            url: 'https://api.github.com/repos/fleetdm/fleet/commits',
-            data: {
-              path: RELATIVE_PATH_TO_OPEN_POSITIONS_YML_IN_FLEET_REPO,
-              page: 1,
-              per_page: 1,//eslint-disable-line camelcase
-            },
-            headers: baseHeadersForGithubRequests,
-          }).intercept((err)=>{
-            return new Error(`When getting the commit history for the open positions YAML to get a lastModifiedAt timestamp, an error occured.`, err);
-          });
-          // The value we'll use for the lastModifiedAt timestamp will be date value of the `commiter` property of the `commit` we got in the API response from github.
-          let mostRecentCommitToThisFile = responseData[0];
-          if(!mostRecentCommitToThisFile.commit || !mostRecentCommitToThisFile.commit.committer) {
-            // Throw an error if the the response from GitHub is missing a commit or commiter.
-            throw new Error(`When trying to get a lastModifiedAt timestamp for the open positions YAML, the response from the GitHub API did not include information about the most recent commit. Response from GitHub: ${util.inspect(responseData, {depth:null})}`);
-          }
-          lastModifiedAt = (new Date(mostRecentCommitToThisFile.commit.committer.date)).getTime(); // Convert the UTC timestamp from GitHub to a JS timestamp.
+
+        let lastModifiedAt = 0;
+        if(getRealTimestamps) {
+          // Get last modified timestamp using git, and represent it as a JS timestamp.
+          // > Inspired by https://github.com/uncletammy/doc-templater/blob/2969726b598b39aa78648c5379e4d9503b65685e/lib/compile-markdown-tree-from-remote-git-repo.js#L265-L273
+          lastModifiedAt = (new Date((await sails.helpers.process.executeCommand.with({
+            command: `git log -1 --format="%ai" '${path.join(topLvlRepoPath, RELATIVE_PATH_TO_OPEN_POSITIONS_YML_IN_FLEET_REPO)}'`,
+            dir: topLvlRepoPath,
+          })).stdout)).getTime();
         }
 
         let openPositionsYaml = await sails.helpers.fs.read(path.join(topLvlRepoPath, RELATIVE_PATH_TO_OPEN_POSITIONS_YML_IN_FLEET_REPO)).intercept('doesNotExist', (err)=>new Error(`Could not find open positions YAML file at "${RELATIVE_PATH_TO_OPEN_POSITIONS_YML_IN_FLEET_REPO}".  Was it accidentally moved?  Raw error: `+err.message));
@@ -807,7 +902,7 @@ module.exports = {
             }
             let pageTitle = openPosition.jobTitle;
 
-            let mdStringForThisOpenPosition = `# ${openPosition.jobTitle}\n\n## Let's start with why we exist. 📡\n\nEver wondered if your employer is monitoring your work computer?\n\nOrganizations make huge investments every year to keep their laptops and servers online, secure, compliant, and usable from anywhere. This is called "device management".\n\nAt Fleet, we think it's time device management became [transparent](https://fleetdm.com/transparency) and [open source](https://fleetdm.com/handbook/company#open-source).\n\n\n## About the company 🌈\n\nYou can read more about the company in our [handbook](https://fleetdm.com/handbook/company), which is public and open to the world.\n\ntldr; Fleet Device Management Inc. is a [recently-funded](https://techcrunch.com/2022/04/28/fleet-nabs-20m-to-enable-enterprises-to-manage-their-devices/) Series A startup founded and backed by the same people who created osquery, the leading open source security agent. Today, osquery is installed on millions of laptops and servers, and it is especially popular with [enterprise IT and security teams](https://www.linuxfoundation.org/press/press-release/the-linux-foundation-announces-intent-to-form-new-foundation-to-support-osquery-community).\n\n\n## Your primary responsibilities 🔭\n${openPosition.responsibilities}\n\n## Are you our new team member? 🧑‍🚀\nIf most of these qualities sound like you, we would love to chat and see if we're a good fit.\n\n${openPosition.experience}\n\n## Why should you join us? 🛸\n\nLearn more about the company and [why you should join us here](https://fleetdm.com/handbook/company#is-it-any-good).\n\n<div purpose="open-position-quote-card"><div><img alt="Deloitte logo" src="/images/logo-deloitte-166x36@2x.png"></div><div purpose="open-position-quote"><div purpose="quote-text"><p>“One of the best teams out there to go work for and help shape security platforms.”</p></div><div purpose="quote-attribution"><strong>Dhruv Majumdar</strong><p>Director Of Cyber Risk & Advisory</p></div></div></div>\n\n\n## Want to join the team?\n\nWant to join the team?\n\nMessage us on [LinkedIn](https://www.linkedin.com/company/fleetdm/). \n\n\n >The salary range for this role is ${openPosition.onTargetEarnings ? openPosition.onTargetEarnings : '$48,000 - $480,000'}. Fleet provides competitive compensation based on our [compensation philosophy](https://fleetdm.com/handbook/company/communications#compensation), as well as comprehensive [benefits](https://fleetdm.com/handbook/company/communications#benefits).`;
+            let mdStringForThisOpenPosition = `# ${openPosition.jobTitle}\n\n## Let's start with why we exist. 📡\n\nEver wondered if your employer is monitoring your work computer?\n\nOrganizations make huge investments every year to keep their laptops and servers online, secure, compliant, and usable from anywhere. This is called "device management".\n\nAt Fleet, we think it's time device management became [transparent](https://fleetdm.com/transparency) and [open source](https://fleetdm.com/handbook/company#open-source).\n\n\n## About the company 🌈\n\nYou can read more about the company in our [handbook](https://fleetdm.com/handbook/company), which is public and open to the world.\n\ntldr; Fleet Device Management Inc. is a [Series B](https://www.businesswire.com/news/home/20250617550974/en/Fleet-Adds-%2427M-to-Usher-in-New-Era-of-Open-Device-Management) startup founded and backed by the same people who created osquery, the leading open source security agent. Today, osquery is installed on millions of laptops and servers, and it is especially popular with [enterprise IT and security teams](https://www.linuxfoundation.org/press/press-release/the-linux-foundation-announces-intent-to-form-new-foundation-to-support-osquery-community).\n\n\n## Your primary responsibilities 🔭\n${openPosition.responsibilities}\n\n## Are you our new team member? 🧑‍🚀\nIf most of these qualities sound like you, we would love to chat and see if we're a good fit.\n\n${openPosition.experience}\n\n## Why should you join us? 🛸\n\nLearn more about the company and [why you should join us here](https://fleetdm.com/handbook/company#is-it-any-good).\n\n<div purpose="open-position-quote-card"><div purpose="open-position-quote"><div purpose="quote-text"><p>“One of the best teams out there to go work for and help shape security platforms.”</p></div></div></div>\n\n\n## Want to join the team?\n\nWant to join the team?\n\n[Message us your Linkedin profile](/contact#apply). \n\n\n >The salary range for this role is ${openPosition.onTargetEarnings ? openPosition.onTargetEarnings : '$48,000 - $480,000'}. Fleet provides competitive compensation based on our [compensation philosophy](https://fleetdm.com/handbook/company/communications#compensation), as well as comprehensive [benefits](https://fleetdm.com/handbook/company/communications#benefits).`;
 
 
             let htmlStringForThisPosition = await sails.helpers.strings.toHtml.with({mdString: mdStringForThisOpenPosition});
@@ -898,14 +993,21 @@ module.exports = {
               // If the table has `"evented": true`, we'll add an evented table label (in html)
               tableMdString += '   <a style="text-decoration: none" purpose="evented-table-label" href="https://fleetdm.com/guides/osquery-evented-tables-overview?utm_source=fleetdm.com&utm_content=table-'+_.escape(encodeURIComponent(table.name))+'"><span>EVENTED TABLE</span></a>\n';
             }
-            // Add the tables description to the markdown string and start building the table in the markdown string
-            tableMdString += '\n\n'+table.description+'\n\n|Column | Type | Description |\n|-|-|-|\n';
+            // Escape angle brackets in table descriptions if they are not wraped in backticks (`)
+            let descriptionForMarkdownPage = table.description.replace(/(`+)[\s\S]*?\1|[<>]/g, (match, backticks)=>{
+              return backticks ? match : _.escape(match);
+            });
 
+            // Add the tables description to the markdown string and start building the table in the markdown string
+            tableMdString += '\n\n'+descriptionForMarkdownPage+'\n\n|Column | Type | Description |\n|-|-|-|\n';
             // Iterate through the columns of the table, we'll add a row to the markdown table element for each column in this schema table
             for(let column of _.sortBy(table.columns, 'name')) {
               let columnDescriptionForTable = '';// Set the initial value of the description that will be added to the table for this column.
               if(column.description) {
-                columnDescriptionForTable = column.description;
+                // Escape angle brackets inside column descriptions.
+                columnDescriptionForTable = column.description.replace(/(`+)[\s\S]*?\1|[<>]/g, (match, backticks)=>{
+                  return backticks ? match : _.escape(match);
+                });
               }
               // Replacing pipe characters and newlines with html entities in column descriptions to keep it from breaking markdown tables.
               columnDescriptionForTable = columnDescriptionForTable.replace(/\|/g, '&#124;').replace(/\n/gm, '&#10;');
@@ -924,14 +1026,26 @@ module.exports = {
                 if(column.platforms.length > 3) {// FUTURE: add support for more than three platform values in columns.
                   throw new Error('Support for more than three platforms in columns has not been implemented yet. If this column is supported on all platforms, you can omit the platforms array entirely.');
                 }
-
+                let lowercasePlatformValuesToFriendlyNames = {
+                  darwin: 'macOS',
+                  macos: 'macOS',
+                  linux: 'Linux',
+                  windows: 'Windows',
+                  chrome: 'ChromeOS',
+                };
+                // Normalize the capitalization of platform names.
+                column.platforms = column.platforms.map((platform)=>{
+                  return lowercasePlatformValuesToFriendlyNames[platform.toLowerCase()];
+                });
+                // Filter out any platforms not included in the list above.
+                column.platforms = _.filter(column.platforms, (platform =>{return !! platform;}));
                 if(column.platforms.length === 3) { // Because there are only four options for platform, we can safely assume that there will be at most 3 platforms, so we'll just handle this one of three ways
                   // If there are three, we'll add a string with an oxford comma. e.g., "On macOS, Windows, and Linux"
                   platformString += `${column.platforms[0]}, ${column.platforms[1]}, and ${column.platforms[2]}`;
                 } else if(column.platforms.length === 2) {
                   // If there are two values in the platforms array, it will be formated as "[Platform 1] and [Platform 2]"
                   platformString += `${column.platforms[0]} and ${column.platforms[1]}`;
-                } else {
+                } else if(column.platforms.length === 1) {
                   // Otherwise, there is only one value in the platform array and we'll add that value to the column's description
                   platformString += column.platforms[0];
                 }
@@ -1014,21 +1128,21 @@ module.exports = {
         let yaml = await sails.helpers.fs.read(path.join(topLvlRepoPath, RELATIVE_PATH_TO_PRICING_TABLE_YML_IN_FLEET_REPO)).intercept('doesNotExist', (err)=>new Error(`Could not find pricing table features YAML file at "${RELATIVE_PATH_TO_PRICING_TABLE_YML_IN_FLEET_REPO}".  Was it accidentally moved?  Raw error: `+err.message));
         let pricingTableFeatures = YAML.parse(yaml, {prettyErrors: true});
         let VALID_PRODUCT_CATEGORIES = ['Endpoint operations', 'Device management', 'Vulnerability management'];
-        let VALID_PRICING_TABLE_CATEGORIES = ['Support', 'Deployment', 'Integrations', 'Configuration', 'Devices', 'Vulnerability management'];
+        let VALID_PRICING_TABLE_CATEGORIES = ['Support', 'Deployment', 'Integrations', 'Configuration', 'Device management', 'Vulnerability management'];
         let VALID_PRICING_TABLE_KEYS = ['industryName', 'description', 'documentationUrl', 'tier', 'jamfProHasFeature', 'jamfProtectHasFeature', 'usualDepartment', 'productCategories', 'pricingTableCategories', 'waysToUse', 'buzzwords', 'demos', 'dri', 'friendlyName', 'moreInfoUrl', 'comingSoonOn', 'screenshotSrc', 'isExperimental'];
         for(let feature of pricingTableFeatures){
+          if(feature.name) {// Compatibility check
+            throw new Error(`Could not build pricing table config from pricing-features-table.yml. A feature has a "name" (${feature.name}) which is no longer supported. To resolve, add a "industryName" to this feature: ${util.inspect(feature)}`);
+          }
           // Throw an error if a feature contains an unrecognized key.
           for(let key of _.keys(feature)){
             if(!VALID_PRICING_TABLE_KEYS.includes(key)){
               throw new Error(`Unrecognized key. Could not build pricing table config from pricing-features-table.yml. The "${feature.industryName}" feature contains an unrecognized key (${key}). To resolve, fix any typos or remove this key and try running this script again.`);
             }
           }
-          if(feature.name) {// Compatibility check
-            throw new Error(`Could not build pricing table config from pricing-features-table.yml. A feature has a "name" (${feature.name}) which is no longer supported. To resolve, add a "industryName" to this feature: ${feature}`);
-          }
           if(feature.industryName !== undefined) {
             if(!feature.industryName || typeof feature.industryName !== 'string') {
-              throw new Error(`Could not build pricing table config from pricing-features-table.yml. A feature has a missing or invalid "industryName". To resolve, set an "industryName" as a valid, non-empty string for this feature ${feature}`);
+              throw new Error(`Could not build pricing table config from pricing-features-table.yml. A feature has a missing or invalid "industryName". To resolve, set an "industryName" as a valid, non-empty string for this feature ${util.inspect(feature)}`);
             }
             feature.name = feature.industryName;//« This is just an alias. FUTURE: update code elsewhere to use the new property instead, and delete this aliasing.
           }
@@ -1059,10 +1173,7 @@ module.exports = {
           if(!feature.tier) { // Throw an error if a feature is missing a `tier`.
             throw new Error(`Could not build pricing table config from pricing-features-table.yml. The ${feature.industryName} feature is missing a "tier". To resolve, add a "tier" (either "Free" or "Premium") to this feature.`);
           } else if(!_.contains(['Free', 'Premium'], feature.tier)){ // Throw an error if a feature's `tier` is not "Free" or "Premium".
-            throw new Error(`Could not build pricing table config from pricing-features-table.yml. The ${feature.industryName} feature has an invalid "tier". to resolve, change the value of this features "tier" (currently set to '+feature.tier+') to be either "Free" or "Premium".`);
-          }
-          if(feature.comingSoon) {// Compatibility check
-            throw new Error(`Could not build pricing table config from pricing-features-table.yml. A feature (industryName: ${feature.industryName}) category has "comingSoon", which is no longer supported. To resolve, remove "comingSoon" or add "comingSoonOn" (YYYY-MM-DD) to this feature ${feature}`);
+            throw new Error(`Could not build pricing table config from pricing-features-table.yml. The ${feature.industryName} feature has an invalid "tier". to resolve, change the value of this features "tier" (currently set to ${feature.tier}) to be either "Free" or "Premium".`);
           }
           if(feature.comingSoonOn !== undefined) {
             if(typeof feature.comingSoonOn !== 'string'){
@@ -1088,20 +1199,20 @@ module.exports = {
           }
           // Check for required values.
           if(!testimonial.quote) {
-            throw new Error(`Could not build testimonial config from testimonials.yml. A testimonial is missing a "quote". To resolve, make sure all testimonials have a "quote" and try running this script again. Testimonial missing a quote: ${testimonial}`);
+            throw new Error(`Could not build testimonial config from testimonials.yml. A testimonial is missing a "quote". To resolve, make sure all testimonials have a "quote" and try running this script again. Testimonial missing a quote: ${util.inspect(testimonial)}`);
           }
           if(!testimonial.quoteAuthorName) {
-            throw new Error(`Could not build testimonial config from testimonials.yml. A testimonial is missing a "quoteAuthorName". To resolve, make sure all testimonials have a "quoteAuthorName", and try running this script again. Testimonial with missing "quoteAuthorName": ${testimonial} `);
+            throw new Error(`Could not build testimonial config from testimonials.yml. A testimonial is missing a "quoteAuthorName". To resolve, make sure all testimonials have a "quoteAuthorName", and try running this script again. Testimonial with missing "quoteAuthorName": ${util.inspect(testimonial)}`);
           }
           if(!testimonial.quoteLinkUrl){
-            throw new Error(`Could not build testimonial config from testimonials.yml. A testimonial is missing a "quoteLinkUrl" (A link to the quote author's LinkedIn profile). To resolve, make sure all testimonials have a "quoteLinkUrl", and try running this script again. Testimonial with missing "quoteLinkUrl": ${testimonial} `);
+            throw new Error(`Could not build testimonial config from testimonials.yml. A testimonial is missing a "quoteLinkUrl" (A link to the quote author's LinkedIn profile). To resolve, make sure all testimonials have a "quoteLinkUrl", and try running this script again. Testimonial with missing "quoteLinkUrl": ${util.inspect(testimonial)} `);
           }
           if(!testimonial.quoteAuthorProfileImageFilename){
-            throw new Error(`Could not build testimonial config from testimonials.yml. A testimonial is missing a "quoteAuthorProfileImageFilename" (The quote author's LinkedIn profile picture). To resolve, make sure all testimonials have a "quoteAuthorProfileImageFilename", and try running this script again. Testimonial with missing "quoteAuthorProfileImageFilename": ${testimonial} `);
+            throw new Error(`Could not build testimonial config from testimonials.yml. A testimonial is missing a "quoteAuthorProfileImageFilename" (The quote author's LinkedIn profile picture). To resolve, make sure all testimonials have a "quoteAuthorProfileImageFilename", and try running this script again. Testimonial with missing "quoteAuthorProfileImageFilename": ${util.inspect(testimonial)} `);
           } else {
             let imageFileExists = await sails.helpers.fs.exists(path.join(topLvlRepoPath, 'website/assets/images/', testimonial.quoteAuthorProfileImageFilename));
             if(!imageFileExists){
-              throw new Error(`Could not build testimonials config from testimonials.yml. A testimonial has a 'quoteAuthorProfileImageFilename' value that points to an image that doesn't exist. Please make sure the file exists in the /website/assets/images/ folder. Invalid quoteImageFilename value: ${testimonial.quoteImageFilename}`);
+              throw new Error(`Could not build testimonials config from testimonials.yml. A testimonial has a 'quoteAuthorProfileImageFilename' value that points to an image that doesn't exist. Please make sure the file exists in the /website/assets/images/ folder. Invalid quoteImageFilename value: ${testimonial.quoteAuthorProfileImageFilename}`);
             }
           }
           if(!testimonial.productCategories) {
@@ -1123,7 +1234,7 @@ module.exports = {
             try {
               videoLinkToCheck = new URL(testimonial.youtubeVideoUrl);
             } catch(err) {
-              throw new Error(`Could not build testimonial config from testimonials.yml. When trying to parse a "youtubeVideoUrl" value, an erro occured. Please make sure all "youtubeVideoUrl" values are valid URLs and standard Youtube links (e.g, https://www.youtube.com/watch?v=siXy9aanOu4), and try running this script again. Invalid "youtubeVideoUrl" value: ${testimonial.youtubeVideoUrl}. error: ${err}`);
+              throw new Error(`Could not build testimonial config from testimonials.yml. When trying to parse a "youtubeVideoUrl" value, an error occured. Please make sure all "youtubeVideoUrl" values are valid URLs and standard Youtube links (e.g, https://www.youtube.com/watch?v=siXy9aanOu4), and try running this script again. Invalid "youtubeVideoUrl" value: ${testimonial.youtubeVideoUrl}. error: ${util.inspect(err)}`);
             }
             // If this is a youtu.be link, the video ID will be the pathname of the URL.
             if(!videoLinkToCheck.host.match(/w*\.*youtube\.com$/)) {
@@ -1145,7 +1256,7 @@ module.exports = {
           if(testimonial.quoteImageFilename) {
             // Throw an error if a testimonial with an image does not have a "quoteLinkUrl"
             if(!testimonial.quoteLinkUrl){
-              throw new Error(`Could not build testimonial config from testimonials.yml. A testimonial with a 'quoteImageFilename' value is missing a 'quoteLinkUrl'. If providing a 'quoteImageFilename', a quoteLinkUrl (The link that the image will go to) is required. Testimonial missing a quoteLinkUrl: ${testimonial}`);
+              throw new Error(`Could not build testimonial config from testimonials.yml. A testimonial with a 'quoteImageFilename' value is missing a 'quoteLinkUrl'. If providing a 'quoteImageFilename', a quoteLinkUrl (The link that the image will go to) is required. Testimonial missing a quoteLinkUrl: ${util.inspect(testimonial)}`);
             }
             // Check if the image used for the testimonials exists.
             let imageFileExists = await sails.helpers.fs.exists(path.join(topLvlRepoPath, 'website/assets/images/', testimonial.quoteImageFilename));
@@ -1179,7 +1290,7 @@ module.exports = {
         });
 
         let githubLabelsToCheck = {};
-        let KNOWN_AUTOMATABLE_FREQUENCIES = ['Daily', 'Weekly', 'Triweekly', 'Monthly', 'Annually'];
+        let KNOWN_AUTOMATABLE_FREQUENCIES = ['Daily', 'Weekly', 'Triweekly', 'Monthly', 'Annually', 'Quarterly'];
         // Process each rituals YAML file. These will be added to the builtStaticContent as JSON
         for(let ritualsYamlFilePath of ritualTablesYamlFiles){
           // Get this rituals.yml file's parent folder name, we'll use this as the key for this section's rituals in the ritualsTables dictionary
@@ -1229,6 +1340,9 @@ module.exports = {
               }
               if(!_.contains(['fleet', 'confidential'], ritual.autoIssue.repo)) {
                 throw new Error(`Could not built rituals from ${ritualsYamlFilePath}. The "autoIssue.repo" value of "${ritual.task}" contains an invalid GitHub repo (${ritual.autoIssue.repo}). Please change this value to be either "fleet" or "confidential" and try running this script again.`);
+              }
+              if(ritual.autoIssue.issueDescription && typeof ritual.autoIssue.issueDescription !== 'string') {
+                throw new Error(`Could not build rituals from ${ritualsYamlFilePath}. "${ritual.task}" has an 'autoIssue' value that has an invalid "issueDescription" value. Please change this value to be a string (currently ${typeof ritual.autoIssue.issueDescription}) that contains the issue description of this rituals GitHub issue and try running this script again.`);
               }
               // Check each label in the labels array
               for(let label of ritual.autoIssue.labels) {
@@ -1296,28 +1410,53 @@ module.exports = {
         let appLibrary = [];
         // Get app library json
         let appsJsonData = await sails.helpers.fs.readJson(path.join(topLvlRepoPath, '/ee/maintained-apps/outputs/apps.json'));
+        // Read the same file as text. This is so we can determine the line number of apps to use in the edit page link.
+        let appsJsonDataAsAString = await sails.helpers.fs.read(path.join(topLvlRepoPath, '/ee/maintained-apps/outputs/apps.json'));
+        let linesInAppsJsonFile = appsJsonDataAsAString.split('\n');
         // Then for each item in the json, build a configuration object to add to the sails.builtStaticContent.appLibrary array.
         await sails.helpers.flow.simultaneouslyForEach(appsJsonData.apps, async(app)=>{
-          // FUTURE: add support for windows apps once the page is updated to be multi-platform.
-          if(app.platform !== 'darwin'){
-            return;
+          // Validate that all FMA have the expected values.
+          if(!app.name) {
+            throw new Error(`Could not build software catalog configuration from the ee/maintained-apps/outputs/apps.json file. An app (${util.inspect(app)}) is missing a "name" value. Please add a "name" value for this app and try running this script again.`);
           }
+          if(!app.slug) {
+            throw new Error(`Could not build software catalog configuration from the ee/maintained-apps/outputs/apps.json file. An app (name: ${app.name}) is missing a "slug" value. Please add a "slug" value for this app and try running this script again.`);
+          }
+          if(!app.unique_identifier) {
+            throw new Error(`Could not build software catalog configuration from the ee/maintained-apps/outputs/apps.json file. An app (name: ${app.name}) is missing a "unique_identifier" value. Please add a "unique_identifier" value for this app and try running this script again.`);
+          }
+          if(!app.description) {
+            throw new Error(`Could not build software catalog configuration from the ee/maintained-apps/outputs/apps.json file. An app (name: ${app.name}) is missing a "description" value. Please add a "description" value for this app and try running this script again.`);
+          }
+          if(!app.platform) {
+            throw new Error(`Could not build software catalog configuration from the ee/maintained-apps/outputs/apps.json file. An app (name: ${app.name}) is missing a "platform" value. Please add a "platform" value for this app and try running this script again.`);
+          }
+
+          // Determine the line in the JSON that the object for this app starts on.
+          // this will allow us to link users directly to the app's position in the JSON file when users want to make a change.
+          let lineWithTheAppsSlugKey = _.find(linesInAppsJsonFile, (line)=>{
+            return line.includes(`"slug": "${app.slug}"`);
+          });
+          let lineNumberForEdittingThisApp = linesInAppsJsonFile.indexOf(lineWithTheAppsSlugKey);
+
+
 
           let appInformation = {
             name: app.name,
-            identifier: app.slug.split('/'+app.platform)[0],
+            identifier: app.slug.replace(/\//, '-'),
             outputSlug: app.slug,
             bundleIdentifier: app.unique_identifier,
             description: app.description,
             platform: app.platform,
+            lineNumberInJson: lineNumberForEdittingThisApp,
           };
 
           // Grab the latest information about these apps from the the ee/maintained-apps folder in the repo.
           let detailedInformationAboutThisApp = await sails.helpers.fs.readJson(path.join(topLvlRepoPath, '/ee/maintained-apps/outputs/'+app.slug+'.json'))
           .intercept('doesNotExist', ()=>{
-            return new Error(`Could not build app library configuration from the ee/maintained-apps folder. When attempting to read a JSON configuration file for ${appInformation.identifier}, no file was found at ${path.join(topLvlRepoPath, '/ee/maintained-apps/outputs/'+app.slug+'.json')}. Was it moved?')}.`);
+            return new Error(`Could not build software catalog configuration from the ee/maintained-apps folder. When attempting to read a JSON configuration file for ${appInformation.identifier}, no file was found at ${path.join(topLvlRepoPath, '/ee/maintained-apps/outputs/'+app.slug+'.json')}. Was it moved?')}.`);
           });
-          let expectedAppIconFilename = `app-icon-${appInformation.identifier}-60x60@2x.png`;
+          let expectedAppIconFilename = `app-icon-${app.slug.split('/'+app.platform)[0]}-60x60@2x.png`;
 
           // FUTURE: copy the app icons from where they are stored in the repo (when they are stored in the repo).
           let iconImageExistsForThisApp = await sails.helpers.fs.exists(path.join(topLvlRepoPath, 'website/assets/images/', expectedAppIconFilename));
@@ -1334,48 +1473,788 @@ module.exports = {
           // Get the uninstall script for this version.
           let scriptToUninstallThisApp = detailedInformationAboutThisApp.refs[latestUninstallScriptRef];
           // Modify the latest uninstall script to be on a single line.
+          if(app.platform === 'darwin'){
 
-          // Remove lines that only contain comments.
-          scriptToUninstallThisApp = scriptToUninstallThisApp.replace(/^\s*#.*$/gm, '');
-          // Condense functions in the uninstall script onto a single line.
-          // For each function in the script:
-          scriptToUninstallThisApp = scriptToUninstallThisApp.replace(/(\w+)\s*\(\)\s*\{([\s\S]*?)^\}/gm, (match, functionName, functionContent)=> {
-            // Split the function content into an array
-            let linesInFunction = functionContent.split('\n');
+            // Remove lines that only contain comments.
+            scriptToUninstallThisApp = scriptToUninstallThisApp.replace(/^\s*#.*$/gm, '');
+            // Condense functions in the uninstall script onto a single line.
+            // For each function in the script:
+            scriptToUninstallThisApp = scriptToUninstallThisApp.replace(/(\w+)\s*\(\)\s*\{([\s\S]*?)^\}/gm, (match, functionName, functionContent)=> {
+              // Split the function content into an array
+              let linesInFunction = functionContent.split('\n');
 
-            // Remove extra leading or trailing whitespace from each line.
-            linesInFunction = linesInFunction.map((line)=>{ return line.trim();});
+              // Remove extra leading or trailing whitespace from each line.
+              linesInFunction = linesInFunction.map((line)=>{ return line.trim();});
 
-            // Remove any empty lines
-            linesInFunction = linesInFunction.filter((lineText)=>{
-              return lineText.length > 0;
+              // Remove any empty lines
+              linesInFunction = linesInFunction.filter((lineText)=>{
+                return lineText.length > 0;
+              });
+              // Iterate through the lines in the function, adding semicolons to lines with commands.
+              linesInFunction = linesInFunction.map((text, lineIndex, lines)=>{
+                // If this is not the last line in the function, and it does not only contain a control stucture keyword, append a semi colon to it.
+                if(lineIndex !== lines.length - 1 && !/^\s*(if|while|for|do|else|then|done|return)/.test(text)) {
+                  return text + ';';
+                }
+                // Otherwise, do not add a semicolon
+                return text;
+              });
+              // Join the lines into a single string
+              let condensedBodyOfFunction = linesInFunction.join(' ');
+
+              // Return the condensed single-line function.
+              return `${functionName}() { ${condensedBodyOfFunction} }`;
             });
-            // Iterate through the lines in the function, adding semicolons to lines with commands.
-            linesInFunction = linesInFunction.map((text, lineIndex, lines)=>{
-              // If this is not the last line in the function, and it does not only contain a control stucture keyword, append a semi colon to it.
-              if(lineIndex !== lines.length - 1 && !/^\s*(if|while|for|do|else|then|done|return)/.test(text)) {
-                return text + ';';
-              }
-              // Otherwise, do not add a semicolon
-              return text;
-            });
-            // Join the lines into a single string
-            let condensedBodyOfFunction = linesInFunction.join(' ');
-
-            // Return the condensed single-line function.
-            return `${functionName}() { ${condensedBodyOfFunction} }`;
-          });
-          // Remove newlines with "&&" and remove any that are added to the end and beginning of the condensed command.
-          scriptToUninstallThisApp = scriptToUninstallThisApp.replace(/\n\s*/g, ' && ').replace(/ && $/, '').replace(/^ && /, '');
+            // Remove newlines with "&&" and remove any that are added to the end and beginning of the condensed command.
+            scriptToUninstallThisApp = scriptToUninstallThisApp.replace(/\n\s*/g, ' && ').replace(/ && $/, '').replace(/^ && /, '');
+          }
 
           // Add the uninstall script and the latest version to this app's configuration.
+          // Note: we esacape the uninstall script to prevent issues when storing these values in the website's JSON configuration.
           appInformation.uninstallScript = scriptToUninstallThisApp;
           appInformation.version = latestVersionOfThisApp.version.split(',')[0];
           appLibrary.push(appInformation);
         });
         builtStaticContent.appLibrary = appLibrary;
       },
+      //
+      //  ███████╗ ██████╗██████╗ ██╗██████╗ ████████╗███████╗    ██╗     ██╗██████╗ ██████╗  █████╗ ██████╗ ██╗   ██╗
+      //  ██╔════╝██╔════╝██╔══██╗██║██╔══██╗╚══██╔══╝██╔════╝    ██║     ██║██╔══██╗██╔══██╗██╔══██╗██╔══██╗╚██╗ ██╔╝
+      //  ███████╗██║     ██████╔╝██║██████╔╝   ██║   ███████╗    ██║     ██║██████╔╝██████╔╝███████║██████╔╝ ╚████╔╝
+      //  ╚════██║██║     ██╔══██╗██║██╔═══╝    ██║   ╚════██║    ██║     ██║██╔══██╗██╔══██╗██╔══██║██╔══██╗  ╚██╔╝
+      //  ███████║╚██████╗██║  ██║██║██║        ██║   ███████║    ███████╗██║██████╔╝██║  ██║██║  ██║██║  ██║   ██║
+      //  ╚══════╝ ╚═════╝╚═╝  ╚═╝╚═╝╚═╝        ╚═╝   ╚══════╝    ╚══════╝╚═╝╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝   ╚═╝
+      //
+      async()=>{
+        let RELATIVE_PATH_TO_SCRIPTS_YML_IN_FLEET_REPO = 'docs/scripts.yml';
+        let yaml = await sails.helpers.fs.read(path.join(topLvlRepoPath, RELATIVE_PATH_TO_SCRIPTS_YML_IN_FLEET_REPO)).intercept('doesNotExist', (err)=>new Error(`Could not find scripts YAML file at "${RELATIVE_PATH_TO_SCRIPTS_YML_IN_FLEET_REPO}".  Was it accidentally moved?  Raw error: `+err.message));
+        let scripts = YAML.parse(yaml, {prettyErrors: true});
+        let scriptsLibrary = [];
+        let scriptSlugsSeen = [];
+
+        for(let script of scripts) {
+          if(!script.name) {
+            throw new Error(`Could not build script library configuration from YAML. A script (${script}) is missing a "name" value. To resolve, add a name to this script, and try running this script again.`);
+          }
+
+          if(!script.description) {
+            throw new Error(`Could not build script library configuration from YAML. A script (${script.name}) is missing a description value. To resolve, add a description to this script and try running this script again.`);
+          }
+
+          if(!script.platform) {
+            throw new Error('missing platform', script);
+          } else if(!['windows', 'macos', 'linux'].includes(script.platform)){
+            throw new Error(`Could not build script library configuration from YAML. A script (${script.name}) has an unsupported platform value (${script.platform}). To resolve, change the platform value to be 'windows', 'macos', or 'linux'`);
+          }
+
+          if(!script.script) {
+            throw new Error(`Could not build script library configuration from YAML. A script (${script.name}) is missing a script value. To resolve, add a script value and try running this script again.`);
+          }
+
+          // Format the script so it be safely stored as a string in the website's JSON configuration.
+          script.script = script.script;
+
+          // Create a url slug for this script
+          script.slug = _.kebabCase(script.platform+' '+script.name);// ex: macos-collect-fleetd-logs
+
+          // Throw an error if there are any duplicate slugs.
+          if(scriptSlugsSeen.includes(script.slug)){
+            throw new Error(`Could not build script library configuration from YAML: scripts as currently named would result in colliding (duplicate) slugs (${script.slug}).  To resolve, rename the ${script.name} script`);
+          }
+          scriptSlugsSeen.push(script.slug);
+
+          scriptsLibrary.push(script);
+        }
+        builtStaticContent.scripts = scriptsLibrary;
+        builtStaticContent.scriptsLibraryYmlRepoPath = RELATIVE_PATH_TO_SCRIPTS_YML_IN_FLEET_REPO;
+      },
+      //  ╦╔╗╔╔╦╗╔═╗╔═╗╦═╗╔═╗╔╦╗╦╔═╗╔╗╔╔═╗
+      //  ║║║║ ║ ║╣ ║ ╦╠╦╝╠═╣ ║ ║║ ║║║║╚═╗
+      //  ╩╝╚╝ ╩ ╚═╝╚═╝╩╚═╩ ╩ ╩ ╩╚═╝╝╚╝╚═╝
+      async()=>{
+        let RELATIVE_PATH_TO_INTEGRATIONS_YML_IN_FLEET_REPO = 'docs/integrations.yml';
+        let yaml = await sails.helpers.fs.read(path.join(topLvlRepoPath, RELATIVE_PATH_TO_INTEGRATIONS_YML_IN_FLEET_REPO)).intercept('doesNotExist', (err)=>new Error(`Could not find integrations YAML file at "${RELATIVE_PATH_TO_INTEGRATIONS_YML_IN_FLEET_REPO}".  Was it accidentally moved?  Raw error: `+err.message));
+        let parsedYaml = YAML.parse(yaml, {prettyErrors: true});
+        if(!parsedYaml || !_.isArray(parsedYaml.categories) || !_.isArray(parsedYaml.integrations)) {
+          throw new Error(`Could not build integrations configuration from ${RELATIVE_PATH_TO_INTEGRATIONS_YML_IN_FLEET_REPO}. The file must have a "categories" list and an "integrations" list.`);
+        }
+        let yamlLines = yaml.split('\n');
+        let categorySlugsSeen = [];
+        // Every category and integration URL, so no two entries collide.
+        let urlsSeen = [];
+        for(let category of parsedYaml.categories) {
+          if(!category.name || !category.slug) {
+            throw new Error(`Could not build integrations configuration from YAML. A category (${util.inspect(category)}) is missing a "name" or "slug" value. To resolve, add the missing value and try running this script again.`);
+          }
+          if(!_.isString(category.name)){
+            throw new Error(`Could not build integrations configuration from YAML. A category (${util.inspect(category)}) has an invalid "name" value (expected a string, but instead got: ${typeof category.name }). To resolve, change the name value to a string and try running this script again.`);
+          }
+          if(!_.isString(category.slug)){
+            throw new Error(`Could not build integrations configuration from YAML. A category (${util.inspect(category)}) has an invalid "slug" value (expected a string, but instead got: ${typeof category.slug }). To resolve, change the slug value to a string and try running this script again.`);
+          }
+          if(categorySlugsSeen.includes(category.slug)) {
+            throw new Error(`Could not build integrations configuration from YAML. More than one category has the slug "${category.slug}". To resolve, give each category a unique slug.`);
+          }
+          categorySlugsSeen.push(category.slug);
+          category.url = '/integrate/'+category.slug;
+          if(urlsSeen.includes(category.url)) {
+            throw new Error(`Could not build integrations configuration from YAML. The URL "${category.url}" is used more than once. To resolve, make sure each category and integration URL is unique.`);
+          }
+          urlsSeen.push(category.url);
+        }
+        for(let integration of parsedYaml.integrations) {
+          for(let requiredKey of ['name', 'url', 'category', 'description', 'summary', 'logo']) {
+            if(!integration[requiredKey]) {
+              throw new Error(`Could not build integrations configuration from YAML. An integration (${integration.name || util.inspect(integration)}) is missing a "${requiredKey}" value. To resolve, add a ${requiredKey} to this integration and try running this script again.`);
+            }
+          }
+          for(let expectedStringAttribute of ['name', 'url', 'category', 'description', 'summary', 'logo']) {
+            if(!_.isString(integration[expectedStringAttribute])) {
+              throw new Error(`Could not build integrations configuration from YAML. An integration (${integration.name || util.inspect(integration)}) has an invalid "${expectedStringAttribute}" value (expected a string, but got: ${typeof integration[expectedStringAttribute]}). To resolve, change the ${expectedStringAttribute} to be a string and try running this script again.`);
+            }
+          }
+          if(!integration.url.match(/^\/integrate\/[a-z0-9-]+\/[a-z0-9-]+$/)) {
+            throw new Error(`Could not build integrations configuration from YAML. The integration "${integration.name}" has an invalid url (${integration.url}). Integration URLs must look like /integrate/{category}/{integration}, using lowercase letters, numbers, and dashes.`);
+          }
+          if(integration.vendorUrl !== undefined && !_.isString(integration.vendorUrl)) {
+            throw new Error(`Could not build integrations configuration from YAML. The integration "${integration.name}" has an invalid "vendorUrl" value (expected a string, but got: ${typeof integration.vendorUrl}). To resolve, change the vendorUrl to be a string or remove it, and try running this script again.`);
+          }
+          integration.alsoListedIn = integration.alsoListedIn || [];
+          for(let categorySlug of [integration.category].concat(integration.alsoListedIn)) {
+            if(!categorySlugsSeen.includes(categorySlug)) {
+              throw new Error(`Could not build integrations configuration from YAML. The integration "${integration.name}" uses a category (${categorySlug}) that is not in the categories list. To resolve, change it to one of: ${categorySlugsSeen.join(', ')}`);
+            }
+          }
+          if(urlsSeen.includes(integration.url)) {
+            throw new Error(`Could not build integrations configuration from YAML. The URL "${integration.url}" is used more than once. To resolve, make sure each category and integration URL is unique.`);
+          }
+          urlsSeen.push(integration.url);
+          let logoExists = await sails.helpers.fs.exists(path.join(topLvlRepoPath, 'website/assets/images/', integration.logo));
+          if(!logoExists) {
+            throw new Error(`Could not build integrations configuration from YAML. The integration "${integration.name}" has a logo (${integration.logo}) that doesn't exist in the website/assets/images/ folder. To resolve, add the image or change the logo value.`);
+          }
+          integration.docs = integration.docs || [];
+          for(let doc of integration.docs) {
+            if(!doc.label || !doc.url) {
+              throw new Error(`Could not build integrations configuration from YAML. The integration "${integration.name}" has a docs link that is missing a "label" or "url" value.`);
+            }
+            if(!_.isString(doc.label) || !_.isString(doc.url)) {
+              throw new Error(`Could not build integrations configuration from YAML. The integration "${integration.name}" has a docs link (${util.inspect(doc)}) with a "label" or "url" value that isn't a string. To resolve, change both values to strings and try running this script again.`);
+            }
+          }
+          integration.slug = integration.url.split('/').pop();
+          integration.categoryName = _.find(parsedYaml.categories, {slug: integration.category}).name;
+          // Used for the "Edit page" link on the integration details page.
+          integration.lineNumberInYaml = _.findIndex(yamlLines, (line)=>{ return line.includes('url: "'+integration.url+'"'); }) + 1;
+        }
+        // Building blocks are Fleet's own extension points (REST API, webhooks, etc.), shown together on one page and linking straight to their docs.
+        let buildingBlocks = parsedYaml.buildingBlocks || [];
+        if(!_.isArray(buildingBlocks)) {
+          throw new Error(`Could not build integrations configuration from ${RELATIVE_PATH_TO_INTEGRATIONS_YML_IN_FLEET_REPO}. "buildingBlocks" must be a list.`);
+        }
+        if(urlsSeen.includes('/integrate/build-anything')) {
+          throw new Error(`Could not build integrations configuration from YAML. "/integrate/build-anything" is reserved for the building blocks page. To resolve, change the category or integration that uses it.`);
+        }
+        urlsSeen.push('/integrate/build-anything');
+        for(let buildingBlock of buildingBlocks) {
+          for(let requiredKey of ['name', 'description', 'url']) {
+            if(!buildingBlock[requiredKey]) {
+              throw new Error(`Could not build integrations configuration from YAML. A building block (${buildingBlock.name || util.inspect(buildingBlock)}) is missing a "${requiredKey}" value. To resolve, add a ${requiredKey} to this building block and try running this script again.`);
+            }
+          }
+          for(let expectedStringAttribute of ['name', 'description', 'url']) {
+            if(!_.isString(buildingBlock[expectedStringAttribute])) {
+              throw new Error(`Could not build integrations configuration from YAML. A building block (${util.inspect(buildingBlock)}) has an invalid "${expectedStringAttribute}" value (expected a string, but got: ${typeof buildingBlock[expectedStringAttribute]}). To resolve, change the ${expectedStringAttribute} to be a string and try running this script again.`);
+            }
+          }
+          if(buildingBlock.logo !== undefined && !_.isString(buildingBlock.logo)) {
+            throw new Error(`Could not build integrations configuration from YAML. The building block "${buildingBlock.name}" has an invalid "logo" value (expected a string, but got: ${typeof buildingBlock.logo}). To resolve, change the logo to be a string or remove it, and try running this script again.`);
+          }
+          if(buildingBlock.logo) {
+            let logoExists = await sails.helpers.fs.exists(path.join(topLvlRepoPath, 'website/assets/images/', buildingBlock.logo));
+            if(!logoExists) {
+              throw new Error(`Could not build integrations configuration from YAML. The building block "${buildingBlock.name}" has a logo (${buildingBlock.logo}) that doesn't exist in the website/assets/images/ folder. To resolve, add the image or change the logo value.`);
+            }
+          }
+        }
+        builtStaticContent.integrationBuildingBlocks = buildingBlocks;
+        builtStaticContent.integrationCategories = _.sortBy(parsedYaml.categories, (category)=>{ return category.name.toLowerCase(); });
+        builtStaticContent.integrations = _.sortBy(parsedYaml.integrations, (integration)=>{ return integration.name.toLowerCase(); });
+        builtStaticContent.integrationsYmlRepoPath = RELATIVE_PATH_TO_INTEGRATIONS_YML_IN_FLEET_REPO;
+      },
+      //   ██████╗ ██████╗ ███╗   ███╗███╗   ███╗ █████╗ ███╗   ██╗██████╗ ███████╗    ██╗     ██╗██████╗ ██████╗  █████╗ ██████╗ ██╗   ██╗
+      //  ██╔════╝██╔═══██╗████╗ ████║████╗ ████║██╔══██╗████╗  ██║██╔══██╗██╔════╝    ██║     ██║██╔══██╗██╔══██╗██╔══██╗██╔══██╗╚██╗ ██╔╝
+      //  ██║     ██║   ██║██╔████╔██║██╔████╔██║███████║██╔██╗ ██║██║  ██║███████╗    ██║     ██║██████╔╝██████╔╝███████║██████╔╝ ╚████╔╝
+      //  ██║     ██║   ██║██║╚██╔╝██║██║╚██╔╝██║██╔══██║██║╚██╗██║██║  ██║╚════██║    ██║     ██║██╔══██╗██╔══██╗██╔══██║██╔══██╗  ╚██╔╝
+      //  ╚██████╗╚██████╔╝██║ ╚═╝ ██║██║ ╚═╝ ██║██║  ██║██║ ╚████║██████╔╝███████║    ███████╗██║██████╔╝██║  ██║██║  ██║██║  ██║   ██║
+      //   ╚═════╝ ╚═════╝ ╚═╝     ╚═╝╚═╝     ╚═╝╚═╝  ╚═╝╚═╝  ╚═══╝╚═════╝ ╚══════╝    ╚══════╝╚═╝╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝   ╚═╝
+      async()=>{
+        let RELATIVE_PATH_TO_MDM_COMMANDS_YML_IN_FLEET_REPO = 'docs/mdm-commands.yml';
+        let yaml = await sails.helpers.fs.read(path.join(topLvlRepoPath, RELATIVE_PATH_TO_MDM_COMMANDS_YML_IN_FLEET_REPO)).intercept('doesNotExist', (err)=>new Error(`Could not find MDM commands YAML file at "${RELATIVE_PATH_TO_MDM_COMMANDS_YML_IN_FLEET_REPO}".  Was it accidentally moved?  Raw error: `+err.message));
+        let linesInYamlFile = yaml.split('\n');
+        let mdmCommands = YAML.parse(yaml, {prettyErrors: true});
+
+        let mdmCommandsLibrary = [];
+        let commandSlugsSeen = [];
+
+        for(let command of mdmCommands) {
+          if(!command.name) {
+            throw new Error(`Could not build MDM command library configuration from YAML. A command (${command}) is missing a "name" value. To resolve, add a name to this command, and try running this script again.`);
+          }
+          if(!command.platform) {
+            throw new Error('missing platform', command);
+          } else if(!['windows', 'apple'].includes(command.platform)){
+            throw new Error(`Could not build MDM command library configuration from YAML. A command (${command.name}) has an unsupported platform value. To resolve, change the platform value to be either 'windows' or 'apple'`);
+          }
+          if(!command.description) {
+            throw new Error(`Could not build MDM command library configuration from YAML. A command (${command.name}) is missing a description value. To resolve, add a description to this command and try running this script again.`);
+          }
+          if(!command.supportedDeviceTypes) {
+            throw new Error(`Could not build MDM command library configuration from YAML. A command (${command.name}) is missing a supportedDeviceTypes value. To resolve, add a supportedDeviceTypes that contains a list of all operating systems that support this command and try running this script again.`);
+          } else if(!_.isArray(command.supportedDeviceTypes)) {
+            throw new Error(`Could not build MDM command library configuration from YAML. A command (${command.name}) has an invalid supportedDeviceTypes value. To resolve, change the supportedDeviceTypes value to be an array of all operating systems that support this command and try running this script again.`);
+          }
+          if(!command.command) {
+            throw new Error(`Could not build MDM command library configuration from YAML. A command (${command.name}) is missing a command value. To resolve, add a command that contains an XML (for Windows commands) or plist (for Apple commands) MDM command, and try running this script again.`);
+          }
+
+          // Determine the line in the yaml that this command starts on.
+          // this will allow us to link users directly to the commands position in the YAML file (currently >1500 lines) when users want to make a change.
+          let lineWithThisCommandsNameKey = _.find(linesInYamlFile, (line)=>{
+            return line.includes('name: '+command.name);
+          });
+          let lineNumberForEdittingThisCommand = linesInYamlFile.indexOf(lineWithThisCommandsNameKey) + 1;
+          command.lineNumberInYaml = lineNumberForEdittingThisCommand; // Set the line number for edits.
+
+
+          if(command.faq !== undefined) {
+            if(!_.isArray(command.faq)) {
+              throw new Error(`Could not build MDM command library configuration from YAML. A command (${command.name}) has an invalid faq value. To resolve, change the faq value to be an array of objects with "question" and "answer" values and try running this script again.`);
+            }
+            for(let faqItem of command.faq) {
+              if(!_.isObject(faqItem) || !_.isString(faqItem.question) || !faqItem.question.trim() || !_.isString(faqItem.answer) || !faqItem.answer.trim()) {
+                throw new Error(`Could not build MDM command library configuration from YAML. A command (${command.name}) has an FAQ item that is missing a "question" or "answer" value. To resolve, make sure every item in this command's faq has a question and an answer, and try running this script again.`);
+              }
+              // Questions are rendered as plain text (in the accordion header and structured data), so drop any Markdown code formatting. This happens before the mustache check, since removing backticks can join braces (e.g. {`{x}`}).
+              faqItem.question = faqItem.question.replace(/`/g, '').trim();
+              // The page is mounted by Vue, so mustache syntax would be interpreted as a template expression.
+              if(faqItem.question.match(/{{|}}/) || faqItem.answer.match(/{{|}}/)) {
+                throw new Error(`Could not build MDM command library configuration from YAML. An FAQ item for a command (${command.name}) contains Vue template syntax ({{ or }}). To resolve, remove the curly braces from the "${faqItem.question}" FAQ item and try running this script again.`);
+              }
+              // Raw HTML would be rendered as-is, so XML element names (e.g. <LocURI>) need to be wrapped in backticks.
+              // Use marked's lexer instead of a regex, so escaped backticks (\`) can't hide a tag and code spans ending in a backslash aren't misread.
+              let answerHasRawHtml = false;
+              // [?]: https://marked.js.org/using_pro#walk-tokens
+              marked.walkTokens(marked.lexer(faqItem.answer), (token)=>{
+                if(token.type === 'html') {
+                  answerHasRawHtml = true;
+                }
+              });
+              if(answerHasRawHtml) {
+                throw new Error(`Could not build MDM command library configuration from YAML. An FAQ answer for a command (${command.name}) contains HTML or an unescaped XML tag. To resolve, wrap any XML element names in backticks in the answer for "${faqItem.question}" and try running this script again.`);
+              }
+              faqItem.answerHtml = await sails.helpers.strings.toHtml.with({mdString: faqItem.answer, addIdsToHeadings: false});
+              // A plain-text version of the answer for the FAQPage structured data.
+              faqItem.answerText = _.unescape(faqItem.answerHtml.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').replace(/\s([.,;:!?)])/g, '$1').replace(/\(\s/g, '(').trim();
+              delete faqItem.answer;
+            }
+          }//ﬁ
+
+          // Note: The command descriptions are escaped because they include references to XML tags (e.g., <Data>) that can cause issues with Vue.
+          command.description = _.escape(command.description);
+          command.command = command.command;
+          // Create a url slug for this script
+          command.slug = _.kebabCase(command.platform+' '+command.name);
+
+          // Throw an error if there are any duplicate slugs.
+          if(commandSlugsSeen.includes(command.slug)){
+            throw new Error(`Could not build MDM command library configuration from YAML: commands as currently named would result in colliding (duplicate) slugs.  To resolve, rename the ${command.name} (platform: ${command.platform}) command`);
+          }
+          commandSlugsSeen.push(command.slug);
+
+          mdmCommandsLibrary.push(command);
+        }
+        builtStaticContent.mdmCommands = mdmCommandsLibrary;
+        builtStaticContent.commandsLibraryYmlRepoPath = RELATIVE_PATH_TO_MDM_COMMANDS_YML_IN_FLEET_REPO;
+      },
+      //
+      //  ╦ ╦╔═╗╦═╗╔╦╗╦ ╦╔═╗╦═╗╔═╗
+      //  ╠═╣╠═╣╠╦╝ ║║║║║╠═╣╠╦╝║╣
+      //  ╩ ╩╩ ╩╩╚══╩╝╚╩╝╩ ╩╩╚═╚═╝
+      // Validate the hardware YAML, work out which /hardware pages exist (device, maker and form factor), and add them to builtStaticContent.hardware.
+      async()=>{
+        let RELATIVE_PATH_TO_HARDWARE_YML_IN_FLEET_REPO = 'website/data/hardware.yml';
+        let yaml = await sails.helpers.fs.read(path.join(topLvlRepoPath, RELATIVE_PATH_TO_HARDWARE_YML_IN_FLEET_REPO)).intercept('doesNotExist', (err)=>new Error(`Could not find hardware YAML file at "${RELATIVE_PATH_TO_HARDWARE_YML_IN_FLEET_REPO}".  Was it accidentally moved?  Raw error: `+err.message));
+        let parsedYaml = YAML.parse(yaml, {prettyErrors: true});
+        for(let requiredKey of ['hardware', 'segments', 'vendors']) {
+          if(!_.isObject(parsedYaml) || !_.isObject(parsedYaml[requiredKey]) || _.isArray(parsedYaml[requiredKey])) {
+            throw new Error(`Could not build hardware configuration from ${RELATIVE_PATH_TO_HARDWARE_YML_IN_FLEET_REPO}. The file must have a top-level "${requiredKey}" dictionary.`);
+          }
+        }
+        for(let requiredKey of ['form_factor_classes', 'form_factors', 'manufacturers']) {
+          if(!_.isObject(parsedYaml.hardware[requiredKey]) || _.isArray(parsedYaml.hardware[requiredKey])) {
+            throw new Error(`Could not build hardware configuration from ${RELATIVE_PATH_TO_HARDWARE_YML_IN_FLEET_REPO}. "hardware" must have a "${requiredKey}" dictionary.`);
+          }
+        }
+        let manufacturers = parsedYaml.hardware.manufacturers;
+        let vendors = parsedYaml.vendors;
+        // Ids are used in page URLs.
+        let URL_SAFE_ID_REGEX = /^[a-z0-9]+(-[a-z0-9]+)*$/;
+        let VALID_SERIES_STATUSES = ['current', 'legacy'];
+        // Lines get a page when they list Fleet or run one of these. Embedded Linux, AOSP Android (no Google services), firmware and RTOS appliances don't count.
+        let OPERATING_SYSTEMS_FLEET_MANAGES = ['macOS', 'iOS', 'iPadOS', 'Windows', 'Windows Server', 'Windows IoT Enterprise', 'Android', 'ChromeOS', 'Linux', 'Ubuntu', 'Pop!_OS', 'SUSE Linux Enterprise', 'Raspberry Pi OS', 'DGX OS'];
+        let filenamesInImagesFolder = await sails.helpers.fs.ls.with({
+          dir: path.join(topLvlRepoPath, 'website/assets/images'),
+          depth: 1,
+          includeDirs: false,
+        });
+        filenamesInImagesFolder = filenamesInImagesFolder.map((imagePath)=>{
+          return path.basename(imagePath);
+        });
+
+        // Vendors
+        for(let vendorId of _.keys(vendors)) {
+          for(let expectedStringAttribute of ['name', 'short_name', 'mdm_product_name', 'description', 'logo']) {
+            if(!_.isObject(vendors[vendorId]) || (vendors[vendorId][expectedStringAttribute] !== undefined && !_.isString(vendors[vendorId][expectedStringAttribute]))) {
+              throw new Error(`Could not build hardware configuration from YAML. A vendor (${vendorId}) has an invalid "${expectedStringAttribute}" value. To resolve, change the ${expectedStringAttribute} to be a string or remove it, and try running this script again.`);
+            }
+          }
+          if(vendors[vendorId].logo && !filenamesInImagesFolder.includes(vendors[vendorId].logo)) {
+            throw new Error(`Could not build hardware configuration from YAML. A vendor (${vendorId}) has a logo (${vendors[vendorId].logo}) that doesn't exist in the website/assets/images/ folder. To resolve, add the image or change the logo value.`);
+          }
+        }
+
+        // Form factor classes
+        let formFactorClasses = {};
+        for(let classId of _.keys(parsedYaml.hardware.form_factor_classes)) {
+          let formFactorClass = parsedYaml.hardware.form_factor_classes[classId];
+          if(!_.isObject(formFactorClass) || !formFactorClass.name) {
+            throw new Error(`Could not build hardware configuration from YAML. A form factor class (${classId}) is missing a "name" value. To resolve, add a name to this form factor class and try running this script again.`);
+          }
+          if(!_.isString(formFactorClass.name)) {
+            throw new Error(`Could not build hardware configuration from YAML. A form factor class (${classId}) has an invalid "name" value (expected a string, but got: ${typeof formFactorClass.name}). To resolve, change the name to be a string and try running this script again.`);
+          }
+          formFactorClasses[classId] = {
+            id: classId,
+            name: formFactorClass.name,
+          };
+        }
+
+        // Form factors
+        let formFactors = {};
+        for(let formFactorId of _.keys(parsedYaml.hardware.form_factors)) {
+          let formFactor = parsedYaml.hardware.form_factors[formFactorId];
+          if(!formFactorId.match(URL_SAFE_ID_REGEX)) {
+            throw new Error(`Could not build hardware configuration from YAML. A form factor has an id (${formFactorId}) that can't be used in a URL. To resolve, change the id to use only lowercase letters, numbers, and dashes, and try running this script again.`);
+          }
+          if(!_.isObject(formFactor) || !formFactor.name) {
+            throw new Error(`Could not build hardware configuration from YAML. A form factor (${formFactorId}) is missing a "name" value. To resolve, add a name to this form factor and try running this script again.`);
+          }
+          if(!_.isString(formFactor.name)) {
+            throw new Error(`Could not build hardware configuration from YAML. A form factor (${formFactorId}) has an invalid "name" value (expected a string, but got: ${typeof formFactor.name}). To resolve, change the name to be a string and try running this script again.`);
+          }
+          if(!formFactorClasses[formFactor.class]) {
+            throw new Error(`Could not build hardware configuration from YAML. A form factor (${formFactorId}) has a "class" value (${formFactor.class}) that is not in form_factor_classes. To resolve, change it to one of: ${_.keys(formFactorClasses).join(', ')}`);
+          }
+          if(formFactor.description !== undefined && !_.isString(formFactor.description)) {
+            throw new Error(`Could not build hardware configuration from YAML. A form factor (${formFactorId}) has an invalid "description" value (expected a string, but got: ${typeof formFactor.description}). To resolve, change the description to be a string or remove it, and try running this script again.`);
+          }
+          // Note: A form factor without a drawing is shown without one.
+          if(formFactor.drawing !== undefined) {
+            if(!_.isString(formFactor.drawing)) {
+              throw new Error(`Could not build hardware configuration from YAML. A form factor (${formFactorId}) has an invalid "drawing" value (expected a string, but got: ${typeof formFactor.drawing}). To resolve, change the drawing to be the filename of an image in the website/assets/images/ folder and try running this script again.`);
+            }
+            if(!filenamesInImagesFolder.includes(formFactor.drawing)) {
+              throw new Error(`Could not build hardware configuration from YAML. A form factor (${formFactorId}) has a drawing (${formFactor.drawing}) that doesn't exist in the website/assets/images/ folder. To resolve, add the image or change the drawing value.`);
+            }
+          }
+          formFactors[formFactorId] = {
+            id: formFactorId,
+            name: formFactor.name,
+            classId: formFactor.class,
+            // The name as it reads mid-sentence: "Laptops" becomes "laptops", but "POS terminals" and "Wi-Fi access points" keep their capitals.
+            nameInSentence: formFactor.name.replace(/^[A-Z][^A-Z\s]*(?=\s|$)/, (firstWord)=>{
+              return firstWord.toLowerCase();
+            }),
+            description: formFactor.description || '',
+            drawingUrl: formFactor.drawing ? '/images/'+formFactor.drawing : '',
+            productLineKeysWithPages: [],
+          };
+        }
+
+        // Manufacturers and their series (validation only, lines are built below once the segments are known.)
+        // While we're here, we'll count how many times each series name is used.
+        let timesUsedBySeriesName = {};
+        for(let makerId of _.keys(manufacturers)) {
+          let manufacturer = manufacturers[makerId];
+          if(!makerId.match(URL_SAFE_ID_REGEX)) {
+            throw new Error(`Could not build hardware configuration from YAML. A manufacturer has an id (${makerId}) that can't be used in a URL. To resolve, change the id to use only lowercase letters, numbers, and dashes, and try running this script again.`);
+          }
+          if(makerId === 'type') {
+            throw new Error(`Could not build hardware configuration from YAML. A manufacturer has an id (${makerId}) that is reserved for the URLs of form factor pages (/hardware/type/). To resolve, change the id of this manufacturer and try running this script again.`);
+          }
+          if(!_.isObject(vendors[makerId]) || !vendors[makerId].name) {
+            throw new Error(`Could not build hardware configuration from YAML. A manufacturer (${makerId}) is missing a "name" value in "vendors". To resolve, add a "${makerId}" entry with a name to "vendors" and try running this script again.`);
+          }
+          if(!_.isString(vendors[makerId].name)) {
+            throw new Error(`Could not build hardware configuration from YAML. A manufacturer (${makerId}) has an invalid "name" value in "vendors" (expected a string, but got: ${typeof vendors[makerId].name}). To resolve, change the name to be a string and try running this script again.`);
+          }
+          if(!_.isObject(manufacturer) || !_.isObject(manufacturer.series) || _.keys(manufacturer.series).length === 0) {
+            throw new Error(`Could not build hardware configuration from YAML. A manufacturer (${makerId}) is missing a "series" value. To resolve, add at least one series to this manufacturer and try running this script again.`);
+          }
+          if(manufacturer.form_factor_intros !== undefined) {
+            for(let formFactorId of _.keys(manufacturer.form_factor_intros)) {
+              if(!formFactors[formFactorId]) {
+                throw new Error(`Could not build hardware configuration from YAML. A manufacturer (${makerId}) has a "form_factor_intros" value for a form factor (${formFactorId}) that is not in form_factors. To resolve, change it to the id of a form factor and try running this script again.`);
+              }
+              if(!_.isString(manufacturer.form_factor_intros[formFactorId])) {
+                throw new Error(`Could not build hardware configuration from YAML. A manufacturer (${makerId}) has an invalid "form_factor_intros" value for ${formFactorId} (expected a string, but got: ${typeof manufacturer.form_factor_intros[formFactorId]}). To resolve, change it to be a string and try running this script again.`);
+              }
+            }
+          }
+          for(let seriesId of _.keys(manufacturer.series)) {
+            let series = manufacturer.series[seriesId];
+            let productLineKey = makerId+'/'+seriesId;
+            if(!seriesId.match(URL_SAFE_ID_REGEX)) {
+              throw new Error(`Could not build hardware configuration from YAML. A series (${productLineKey}) has an id that can't be used in a URL. To resolve, change the id to use only lowercase letters, numbers, and dashes, and try running this script again.`);
+            }
+            for(let requiredKey of ['name', 'used_for']) {
+              if(!_.isObject(series) || !series[requiredKey]) {
+                throw new Error(`Could not build hardware configuration from YAML. A series (${productLineKey}) is missing a "${requiredKey}" value. To resolve, add a ${requiredKey} to this series and try running this script again.`);
+              }
+              if(!_.isString(series[requiredKey])) {
+                throw new Error(`Could not build hardware configuration from YAML. A series (${productLineKey}) has an invalid "${requiredKey}" value (expected a string, but got: ${typeof series[requiredKey]}). To resolve, change the ${requiredKey} to be a string and try running this script again.`);
+              }
+            }
+            if(!formFactors[series.form_factor]) {
+              throw new Error(`Could not build hardware configuration from YAML. A series (${productLineKey}) has a "form_factor" value (${series.form_factor}) that is not in form_factors. To resolve, change it to the id of a form factor and try running this script again.`);
+            }
+            if(series.status !== undefined && !VALID_SERIES_STATUSES.includes(series.status)) {
+              throw new Error(`Could not build hardware configuration from YAML. A series (${productLineKey}) has an unsupported "status" value (${series.status}). To resolve, change the status to be one of: ${VALID_SERIES_STATUSES.join(', ')}`);
+            }
+            if(series.display_name !== undefined && (!series.display_name || !_.isString(series.display_name))) {
+              throw new Error(`Could not build hardware configuration from YAML. A series (${productLineKey}) has an invalid "display_name" value. To resolve, change the display_name to be a string or remove it, and try running this script again.`);
+            }
+            for(let keyOfExpectedListOfStrings of ['operating_systems', 'models', 'facts']) {
+              if(series[keyOfExpectedListOfStrings] !== undefined && (!_.isArray(series[keyOfExpectedListOfStrings]) || !_.every(series[keyOfExpectedListOfStrings], _.isString))) {
+                throw new Error(`Could not build hardware configuration from YAML. A series (${productLineKey}) has an invalid "${keyOfExpectedListOfStrings}" value. To resolve, change ${keyOfExpectedListOfStrings} to be a list of strings and try running this script again.`);
+              }
+            }
+            if(series.drawing !== undefined) {
+              if(!_.isString(series.drawing)) {
+                throw new Error(`Could not build hardware configuration from YAML. A series (${productLineKey}) has an invalid "drawing" value (expected a string, but got: ${typeof series.drawing}). To resolve, change the drawing to be the filename of an image in the website/assets/images/ folder, or remove it to use the form factor's drawing, and try running this script again.`);
+              }
+              if(!filenamesInImagesFolder.includes(series.drawing)) {
+                throw new Error(`Could not build hardware configuration from YAML. A series (${productLineKey}) has a drawing (${series.drawing}) that doesn't exist in the website/assets/images/ folder. To resolve, add the image or change the drawing value.`);
+              }
+            }
+            if(series.maker_locked !== undefined && (!series.maker_locked || !_.isString(series.maker_locked))) {
+              throw new Error(`Could not build hardware configuration from YAML. A series (${productLineKey}) has an invalid "maker_locked" value. To resolve, change maker_locked to be a string that says why only the maker can manage this series, or remove it, and try running this script again.`);
+            }
+            if(series.price_usd !== undefined) {
+              if(!_.isArray(series.price_usd) || ![1, 2].includes(series.price_usd.length) || !_.every(series.price_usd, _.isNumber)) {
+                throw new Error(`Could not build hardware configuration from YAML. A series (${productLineKey}) has an invalid "price_usd" value. To resolve, change price_usd to be a list of one number (a price) or two numbers (a price range) and try running this script again.`);
+              }
+            }
+            if(series.faq !== undefined) {
+              if(!_.isArray(series.faq)) {
+                throw new Error(`Could not build hardware configuration from YAML. A series (${productLineKey}) has an invalid "faq" value. To resolve, change faq to be a list of questions and try running this script again.`);
+              }
+              for(let question of series.faq) {
+                if(!_.isObject(question) || !_.isString(question.q) || !_.isString(question.a)) {
+                  throw new Error(`Could not build hardware configuration from YAML. A series (${productLineKey}) has a question in its "faq" (${util.inspect(question)}) that is missing a "q" or "a" value, or has one that isn't a string. To resolve, give every question a "q" and an "a" and try running this script again.`);
+                }
+              }
+            }
+            if(series.managed_with !== undefined) {
+              for(let keyOfExpectedListOfStrings of ['mdm', 'maker_tools']) {
+                if(series.managed_with[keyOfExpectedListOfStrings] !== undefined && (!_.isArray(series.managed_with[keyOfExpectedListOfStrings]) || !_.every(series.managed_with[keyOfExpectedListOfStrings], _.isString))) {
+                  throw new Error(`Could not build hardware configuration from YAML. A series (${productLineKey}) has an invalid "managed_with.${keyOfExpectedListOfStrings}" value. To resolve, change it to be a list of strings and try running this script again.`);
+                }
+              }
+            }
+            let lowerCaseSeriesName = series.name.toLowerCase();
+            timesUsedBySeriesName[lowerCaseSeriesName] = (timesUsedBySeriesName[lowerCaseSeriesName] || 0) + 1;
+          }
+        }
+
+        // Segments
+        let segmentAndSubSegmentNames = [];
+        let subSegmentsByProductLineKey = {};
+        for(let segmentId of _.keys(parsedYaml.segments)) {
+          let segment = parsedYaml.segments[segmentId];
+          if(!_.isObject(segment) || !segment.name || !_.isString(segment.name)) {
+            throw new Error(`Could not build hardware configuration from YAML. A segment (${segmentId}) is missing a "name" value, or has one that isn't a string. To resolve, add a name to this segment and try running this script again.`);
+          }
+          segmentAndSubSegmentNames.push(segment.name);
+          // A segment without sub-segments counts devices itself, so we'll treat it as its own sub-segment.
+          let subSegments = [];
+          if(segment.sub_segments) {
+            for(let subSegmentId of _.keys(segment.sub_segments)) {
+              subSegments.push(_.extend({id: subSegmentId}, segment.sub_segments[subSegmentId]));
+            }
+          } else {
+            subSegments.push(_.extend({id: segmentId}, segment));
+          }
+          for(let subSegment of subSegments) {
+            if(!subSegment.name || !_.isString(subSegment.name)) {
+              throw new Error(`Could not build hardware configuration from YAML. A sub-segment (${segmentId}: ${subSegment.id}) is missing a "name" value, or has one that isn't a string. To resolve, add a name to this sub-segment and try running this script again.`);
+            }
+            segmentAndSubSegmentNames.push(subSegment.name);
+            for(let productLineKey of _.keys(subSegment.hardware_units_millions || {})) {
+              let makerId = productLineKey.split('/')[0];
+              let seriesId = productLineKey.split('/')[1];
+              if(productLineKey.split('/').length !== 2 || !manufacturers[makerId] || !manufacturers[makerId].series[seriesId]) {
+                throw new Error(`Could not build hardware configuration from YAML. A sub-segment (${segmentId}: ${subSegment.id}) has a "hardware_units_millions" value for a series (${productLineKey}) that is not in "hardware". To resolve, change it to "<manufacturer id>/<series id>" for an existing series, or remove it, and try running this script again.`);
+              }
+              if(!_.isNumber(subSegment.hardware_units_millions[productLineKey])) {
+                throw new Error(`Could not build hardware configuration from YAML. A sub-segment (${segmentId}: ${subSegment.id}) has an invalid "hardware_units_millions" value for ${productLineKey} (expected a number, but got: ${typeof subSegment.hardware_units_millions[productLineKey]}). To resolve, change it to be a number and try running this script again.`);
+              }
+              if(!subSegmentsByProductLineKey[productLineKey]) {
+                subSegmentsByProductLineKey[productLineKey] = [];
+              }
+              subSegmentsByProductLineKey[productLineKey].push({
+                id: subSegment.id,
+                segmentName: segment.name,
+                name: subSegment.name,
+                plain: subSegment.plain || '',
+                situation: subSegment.situation || '',
+                unitsMillions: subSegment.hardware_units_millions[productLineKey],
+              });
+            }
+          }
+        }
+
+        // The words used in form factor and segment names, without their plural or past tense endings.
+        // A series named only with these ("Self-checkout", "POS terminals") has a generic name, so its page adds the maker: "NCR self-checkout".
+        let genericWords = [];
+        for(let formFactorOrSegmentName of _.pluck(formFactors, 'name').concat(segmentAndSubSegmentNames)) {
+          for(let word of formFactorOrSegmentName.toLowerCase().split(/[\s,()\/-]+/)) {
+            genericWords.push(word.replace(/(s|ed)$/, ''));
+          }
+        }
+
+        // Makers and product lines
+        let makers = {};
+        let productLines = {};
+        let mdmNames = {};
+        for(let makerId of _.keys(manufacturers)) {
+          let manufacturer = manufacturers[makerId];
+          let makerName = vendors[makerId].short_name || vendors[makerId].name;
+          let productLineKeysWithPages = [];
+          for(let seriesId of _.keys(manufacturer.series)) {
+            let series = manufacturer.series[seriesId];
+            let productLineKey = makerId+'/'+seriesId;
+            let operatingSystems = series.operating_systems || [];
+            let managedWith = series.managed_with || {};
+            let mdmIds = managedWith.mdm || [];
+            // Only devices Fleet manages get pages: the line lists Fleet, or runs an operating system Fleet manages.
+            // (The operating systems cover iPhone, Android, ChromeOS and similar lines that don't list Fleet yet.)
+            if(!mdmIds.includes('fleet') && _.intersection(operatingSystems, OPERATING_SYSTEMS_FLEET_MANAGES).length === 0) {
+              continue;
+            }
+            let subSegments = _.sortBy(subSegmentsByProductLineKey[productLineKey] || [], (subSegment)=>{
+              return -subSegment.unitsMillions;
+            });
+            let lowerCaseSeriesName = series.name.toLowerCase();
+            let seriesNameWithoutBrackets = series.name.replace(/\s*\(.*?\)/g, '');
+
+            // The data has no grammatical number, so guess: a list of models ("CT40 and CT45") or a plural last word ("cameras" yes, "T series" no).
+            // A "plural" value in the YAML wins.
+            let seriesNameIsListOfModels = !!seriesNameWithoutBrackets.match(/,| and /);
+            let isPlural = seriesNameIsListOfModels || (!!_.last(seriesNameWithoutBrackets.split(' ')).match(/[a-rt-zA-RT-Z]s$/) && !series.name.match(/series$/i));
+            if(series.plural !== undefined) {
+              isPlural = !!series.plural;
+            }
+
+            // A name is generic if two or more makers use it ("Education Chromebooks", "ATMs"), or if it is made up of generic words.
+            let seriesNameStartsWithMakerName = _.startsWith(lowerCaseSeriesName, makerName.toLowerCase().split(' ')[0]);
+            let seriesNameIsMadeOfGenericWords = _.every(lowerCaseSeriesName.split(/[\s-]+/), (word)=>{
+              return genericWords.includes(word.replace(/(s|ed)$/, ''));
+            });
+            let isGenericName = !seriesNameStartsWithMakerName && (timesUsedBySeriesName[lowerCaseSeriesName] > 1 || seriesNameIsMadeOfGenericWords);
+
+            // The name used in headings, like "What is the Zebra TC7x?" and "What are Panasonic Toughbook tablets?"
+            let displayName = series.name;
+            if(!seriesNameStartsWithMakerName) {
+              displayName = makerName+' '+series.name;
+            }
+            if(isGenericName) {
+              // Lowercase the first word of a generic name ("NCR self-checkout"), unless the name has other capitals or the first word isn't a generic one.
+              let firstWordOfSeriesNameMatch = series.name.match(/^[A-Z][^A-Z\s]*(?=[\s-]|$)/);
+              if(firstWordOfSeriesNameMatch) {
+                let firstWordOfSeriesName = firstWordOfSeriesNameMatch[0];
+                let restOfSeriesName = series.name.slice(firstWordOfSeriesName.length);
+                if(!restOfSeriesName.match(/[A-Z]/) && genericWords.includes(firstWordOfSeriesName.toLowerCase().split('-')[0].replace(/(s|ed)$/, ''))) {
+                  displayName = makerName+' '+firstWordOfSeriesName.toLowerCase()+restOfSeriesName;
+                }
+              }
+            }
+            // A "display_name" in the YAML fixes names these rules get wrong, like "Lenovo Motorola moto g".
+            if(series.display_name) {
+              displayName = series.display_name;
+            }
+            // Plural names and cloud services don't take an article: "What are Panasonic Toughbook tablets?", "What is Microsoft Dev Box?"
+            let nameInSentence = 'the '+displayName;
+            if((isPlural && !seriesNameIsListOfModels) || formFactors[series.form_factor].classId === 'virtual') {
+              nameInSentence = displayName;
+            }
+            // A price note that is about licensing is shown on the device page as "License:".
+            let licenseNote = '';
+            if(series.price_note && series.price_note.match(/licen[cs]e|subscription|upgrade/i)) {
+              licenseNote = series.price_note;
+            }
+
+            for(let mdmId of mdmIds) {
+              // Management tools are named by product, not company, for vendors that sell more than one thing.
+              // An id that isn't in "vendors" is already the tool's name.
+              mdmNames[mdmId] = mdmId;
+              if(vendors[mdmId]) {
+                mdmNames[mdmId] = vendors[mdmId].mdm_product_name || vendors[mdmId].short_name || vendors[mdmId].name;
+              }
+            }
+
+            productLines[productLineKey] = {
+              key: productLineKey,
+              id: seriesId,
+              makerId,
+              makerName,
+              name: series.name,
+              displayName,
+              isGenericName,
+              formFactorId: series.form_factor,
+              status: series.status || 'current',
+              operatingSystems,
+              models: series.models || [],
+              looksLike: series.looks_like || '',
+              imagine: series.imagine || '',
+              usedFor: series.used_for,
+              facts: series.facts || [],
+              priceUsd: series.price_usd || null,
+              priceNote: series.price_note || '',
+              licenseNote,
+              // Why only the maker can manage this series. Pages don't offer Fleet for a series that has this.
+              makerLocked: series.maker_locked || '',
+              mdmIds,
+              makerTools: managedWith.maker_tools || [],
+              enrollment: managedWith.enrollment || '',
+              howToTell: series.how_to_tell || '',
+              faq: series.faq || [],
+              // A line uses its form factor's drawing unless it has its own.
+              drawingUrl: series.drawing ? '/images/'+series.drawing : formFactors[series.form_factor].drawingUrl,
+              subSegments,
+              unitsMillions: _.sum(subSegments, (subSegment)=>{
+                return subSegment.unitsMillions;
+              }),
+              isPlural,
+              nameInSentence,
+            };
+            productLineKeysWithPages.push(productLineKey);
+            formFactors[series.form_factor].productLineKeysWithPages.push(productLineKey);
+          }//∞
+
+          // A maker with no lines that have pages is left out.
+          if(productLineKeysWithPages.length === 0) {
+            continue;
+          }
+          // A maker gets a page when two or more of its lines have pages. With exactly one, its URL is that device page.
+          let makerHasPage = productLineKeysWithPages.length >= 2;
+          let redirectTo = '';
+          if(!makerHasPage) {
+            redirectTo = '/hardware/'+productLineKeysWithPages[0];
+          }
+          makers[makerId] = {
+            id: makerId,
+            name: makerName,
+            description: vendors[makerId].description || '',
+            // The introduction above each group of lines on the maker's page, by form factor.
+            formFactorIntros: manufacturer.form_factor_intros || {},
+            productLineKeysWithPages: _.sortBy(productLineKeysWithPages, (productLineKey)=>{
+              return -productLines[productLineKey].unitsMillions;
+            }),
+            hasPage: makerHasPage,
+            redirectTo,
+            url: makerHasPage ? '/hardware/'+makerId : redirectTo,
+            logoUrl: vendors[makerId].logo ? '/images/'+vendors[makerId].logo : '',
+          };
+        }//∞
+
+        // Now that we know which lines have pages, work out which form factors have a page.
+        for(let formFactor of _.values(formFactors)) {
+          formFactor.productLineKeysWithPages = _.sortBy(formFactor.productLineKeysWithPages, (productLineKey)=>{
+            return -productLines[productLineKey].unitsMillions;
+          });
+          formFactor.hasPage = formFactor.productLineKeysWithPages.length >= 1;
+          formFactor.url = formFactor.hasPage ? '/hardware/type/'+formFactor.id : '';
+        }
+
+        // Note: Only makers and lines that have a URL are included. `productLines` are the device pages, keyed by "<maker id>/<series id>".
+        builtStaticContent.hardware = {
+          formFactorClasses,
+          formFactors,
+          makers,
+          productLines,
+          mdmNames,
+        };
+        builtStaticContent.hardwareYmlRepoPath = RELATIVE_PATH_TO_HARDWARE_YML_IN_FLEET_REPO;
+      },
+      //
+      //  ╔═╗╦  ╔═╗╔═╗╔╦╗╔═╗╔╦╗╦    ╦╔╗╔╔═╗╔╦╗╔═╗╦  ╦  ╔═╗╦═╗  ╦  ╦╔╗╔╦╔═╔═╗
+      //  ╠╣ ║  ║╣ ║╣  ║ ║   ║ ║    ║║║║╚═╗ ║ ╠═╣║  ║  ║╣ ╠╦╝  ║  ║║║║╠╩╗╚═╗
+      //  ╚  ╩═╝╚═╝╚═╝ ╩ ╚═╝ ╩ ╩═╝  ╩╝╚╝╚═╝ ╩ ╩ ╩╩═╝╩═╝╚═╝╩╚═  ╩═╝╩╝╚╝╩ ╩╚═╝
+      // Fetch the latest URLS of the latest fleetctl installers from GitHub for the /download page.
+      // Note: This request is sent to GitHub regardless of whether a githubAccessToken input was provided.
+      async()=>{
+        let latestFleetReleaseDetails = await sails.helpers.http.get.with({
+          url: 'https://api.github.com/repos/fleetdm/fleet/releases/latest',
+          headers: baseHeadersForGithubRequests,
+        }).intercept((err) =>{
+          return new Error(`When sending a request to the GitHub API to get links for the latest released fleetctl installers, an error occurred. Full error: ${util.inspect(err)}`);
+        });
+        let downloadAssets = latestFleetReleaseDetails.assets;
+        let macOsInstaller = _.find(downloadAssets, (asset)=> { return  _.endsWith(asset.browser_download_url, '_mac.pkg');});
+        let windowsInstaller = _.find(downloadAssets, (asset)=> { return _.endsWith(asset.browser_download_url, '_windows_amd64.msi');});
+        let windowsArmInstaller = _.find(downloadAssets, (asset)=> { return _.endsWith(asset.browser_download_url, '_windows_arm64.msi');});
+        if(!macOsInstaller || !windowsInstaller || !windowsArmInstaller) {
+          let otherRecentFleetReleases = await sails.helpers.http.get.with({
+            url: 'https://api.github.com/repos/fleetdm/fleet/releases',
+            headers: baseHeadersForGithubRequests,
+          }).intercept((err) =>{
+            return new Error(`When sending a request to the GitHub API to get links for the latest released fleetctl installers, an error occurred. Full error: ${util.inspect(err)}`);
+          });
+
+          // Find all releases that contains all three installer assets.
+          let completeReleases = _.filter(otherRecentFleetReleases, (release)=>{
+            return _.some(release.assets, (asset)=> { return _.endsWith(asset.browser_download_url, '_mac.pkg');}) &&
+              _.some(release.assets, (asset)=> { return _.endsWith(asset.browser_download_url, '_windows_amd64.msi');}) &&
+              _.some(release.assets, (asset)=> { return _.endsWith(asset.browser_download_url, '_windows_arm64.msi');});
+          });
+          // Get the latest "complete" release to use.
+          let latestCompleteRelease = _.last(_.sortBy(completeReleases, (release)=>{ return new Date(release.published_at).getTime(); }));
+          if(!latestCompleteRelease) {
+            throw new Error(`When getting information about recent Fleet releases to find installers for the download page, no release containing macOS, Windows (amd64), and Windows (arm64) installers was found in the GitHub API response.`);
+          }
+          if(!macOsInstaller) {
+            sails.log.warn(`When getting information about the latest release (${latestFleetReleaseDetails.name}) to get installer links for the download page, no installer for macOS was found in the release assets. The download page will link to an older version (${latestCompleteRelease.name}) for macOS.`);
+            macOsInstaller = _.find(latestCompleteRelease.assets, (asset)=> { return _.endsWith(asset.browser_download_url, '_mac.pkg');});
+          }
+          if(!windowsInstaller) {
+            sails.log.warn(`When getting information about the latest release (${latestFleetReleaseDetails.name}) to get installer links for the download page, no installer for Windows (amd64) was found in the release assets. The download page will link to an older version (${latestCompleteRelease.name}) for Windows (amd64).`);
+            windowsInstaller = _.find(latestCompleteRelease.assets, (asset)=> { return _.endsWith(asset.browser_download_url, '_windows_amd64.msi');});
+          }
+          if(!windowsArmInstaller) {
+            sails.log.warn(`When getting information about the latest release (${latestFleetReleaseDetails.name}) to get installer links for the download page, no installer for Windows (arm64) was found in the release assets. The download page will link to an older version (${latestCompleteRelease.name}) for Windows (arm64).`);
+            windowsArmInstaller = _.find(latestCompleteRelease.assets, (asset)=> { return _.endsWith(asset.browser_download_url, '_windows_arm64.msi');});
+          }
+        }
+        builtStaticContent.fleetctlDownloadUrls = {
+          macOs: macOsInstaller.browser_download_url,
+          windows: windowsInstaller.browser_download_url,
+          windowsArm: windowsArmInstaller.browser_download_url,
+        };
+      }
     ]);
+
     //  ██████╗ ███████╗██████╗ ██╗      █████╗  ██████╗███████╗       ███████╗ █████╗ ██╗██╗     ███████╗██████╗  ██████╗
     //  ██╔══██╗██╔════╝██╔══██╗██║     ██╔══██╗██╔════╝██╔════╝       ██╔════╝██╔══██╗██║██║     ██╔════╝██╔══██╗██╔════╝██╗
     //  ██████╔╝█████╗  ██████╔╝██║     ███████║██║     █████╗         ███████╗███████║██║██║     ███████╗██████╔╝██║     ╚═╝

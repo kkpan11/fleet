@@ -87,10 +87,10 @@ module.exports.custom = {
 
 
   // Other integrations:
-  // openAiSecret: undefined,
+  // anthropicSecret: undefined,
   // iqSecret: undefined, // You gotta use the base64-encoded API secret.  (Get it in your account settings in LeadIQ.)
-  // salesforceIntegrationUsername: undefined,
-  // salesforceIntegrationPasskey: undefined,
+  // salesforceIntegrationClientId: undefined,
+  // salesforceIntegrationClientSecret: undefined,
 
   // For cleaning up LinkedIn URLs before creating CRM records.
   RX_PROTOCOL_AND_COMMON_SUBDOMAINS: /^(https?\:\/\/)?(www\.|about\.|ch\.|uk\.|pl\.|ca\.|jp\.|im\.|fr\.|pt\.|vn\.|pk\.|in\.|lu\.|mu\.|nl\.|np\.)*/,
@@ -120,22 +120,32 @@ module.exports.custom = {
     // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
     // 🚀 Code for core product and integrations
-    'ee/tools/puppet': 'georgekarrv', //« Puppet integration (especially useful with macOS MDM turned on) -- FYI: Originally developed by request from "customer-eponym"
     'tools/api': 'lukeheath', //« Scripts used to interact with the Fleet API
 
     // ⚗️ Reference, config surface, built-in queries, API, and other documentation
-    // 'docs/Using-Fleet/REST-API.md': '',              // « Covered in CODEOWNERS (2023-07-22)
-    // 'docs/Contributing/reference/api-for-contributors.md': '', // « Covered in CODEOWNERS (2023-07-22)
-    // 'schema': '',                                    // « Covered in CODEOWNERS (2023-07-22)
-    'docs/01-Using-Fleet/standard-query-library/standard-query-library.yml': 'rachaelshaw', //« Built-in queries
-    '/docs/get-started/faq': 'zayhanlon',
-    'ee/cis': 'sharon-fdm',//« Fleet Premium only: built-in queries  (built-in policies for CIS benchmarks)  -- FYI: On 2023-07-15, we changed this so that Sharon, Lucas, and Rachel are all maintainers, but where there is a single DRI who is automatically requested approval from.
+    'docs/Configuration': 'noahtalerman', //« Interim API design DRI. Not a required reviewer (no CODEOWNERS entry), so anyone at Fleet can approve.
+    'docs/API/rest-api.md': 'noahtalerman', //« Interim API design DRI. Not a required reviewer.
+    'docs/Contributing/reference/api-for-contributors.md': 'noahtalerman', //« Interim API design DRI. Not a required reviewer.
+    'docs/Contributing/reference/configuration-for-contributors.md': 'noahtalerman', //« Interim API design DRI. Not a required reviewer.
+    'schema': 'noahtalerman',                               // Data tables (osquery/fleetd schema) documentation
+    'docs/01-Using-Fleet/standard-query-library/standard-query-library.yml': 'noahtalerman', //« Built-in queries
+    'docs/get-started/faq': 'zayhanlon',
+    'docs/solutions': 'ddribeiro',
+    'docs/integrations.yml': 'allenhouchins', //« Integrations directory on fleetdm.com/integrations. Not a required reviewer (no CODEOWNERS owners).
+    'docs/solutions/cis': 'sharon-fdm',//« Built-in queries  (built-in policies for CIS benchmarks)  -- FYI: On 2023-07-15, we changed this so that Sharon, Lucas, and Rachel are all maintainers, but where there is a single DRI who is automatically requested approval from.
 
     // Fleet's internal IT and security (+dogfooding)
     'it-and-security': 'allenhouchins',
 
+    // 🤖 fleet-gitops and fleet-maintained-apps agent skills
+    '.claude/skills/fleet-gitops': 'allenhouchins',
+    '.claude/skills/fleet-maintained-apps': 'allenhouchins',
+    'cmd/fleetctl/fleetctl/templates/new/.agents/skills/fleet-gitops': 'allenhouchins', //« The one fleet-gitops skill copy (.claude/skills/fleet-gitops points here)
+    'cmd/fleetctl/fleetctl/templates/new/.claude/skills/fleet-gitops': 'allenhouchins',
+
     // 🫧 Articles and release notes
-    'articles': 'mikermcneil',
+    'articles': 'allenhouchins',
+    'articles/fleet-usage-statistics.md': 'noahtalerman', //« Usage stats guide (more specific than the 'articles' catch-all above)
     'CHANGELOG.md': 'lukeheath',
 
     // 🫧 Website (fleetdm.com)
@@ -147,7 +157,8 @@ module.exports.custom = {
     'website/config': 'eashaw',
     'website/config/routes.js': 'eashaw',//« Website redirects and URLs
     'website/scripts': 'eashaw',
-    'website/package.json': 'eashaw',
+    'website/package.json': 'eashaw',// « This is where new website dependencies get added
+    'website/.sailsrc': 'eashaw', // «This gets changed automatically when docs are compiled, so it's easy to accidentally check in changes that shouldn't be checked in.
 
     // 🫧 Vulnerability dashboard
     'ee/vulnerability-dashboard': 'eashaw',// (catch-all)
@@ -159,41 +170,63 @@ module.exports.custom = {
     'ee/vulnerability-dashboard/scripts': 'eashaw',
     'ee/vulnerability-dashboard/package.json': 'eashaw',
 
-    // 🫧 Bulk operations dashboard
-    'ee/bulk-operations-dashboard': 'eashaw',// (catch-all)
+    // 🫧 Fleet agent downloader app
+    'ee/fleet-agent-downloader': 'eashaw',// (catch-all)
 
-    // 🫧 Pricing and features
+    // Handbook
     'handbook/company/pricing-features-table.yml': 'noahtalerman',
+    'handbook/company/product-maturity-assessment.md': 'allenhouchins',
     'handbook/company/testimonials.yml': 'mike-j-thomas',
-
-    // Dev process
     'handbook/company/product-groups.md': 'lukeheath',
+    'handbook/company/legal': 'mikermcneil',
+    'handbook/company/writing.md': 'mike-j-thomas',
     'handbook/engineering': 'lukeheath',
     'handbook/product-design': 'noahtalerman',
-
+    'handbook/finance': 'rfoo2015',
+    'handbook/people': 'ireedy',
+    'handbook/it': 'allenhouchins',
+    'handbook/sales': 'chazmac6',
+    'handbook/customer-success': 'zayhanlon',
+    'handbook/marketing': 'allenhouchins',
+    'handbook/ceo': 'mikermcneil',
+    'handbook/README.md': 'mikermcneil',
+    'handbook/company/README.md': 'mikermcneil',
+    'handbook/company/why-this-way.md': 'mikermcneil',
+    'handbook/company/communications.md': 'ireedy',
+    'handbook/company/leadership.md': 'mikermcneil',
+    'handbook/it/security.md': 'allenhouchins',
+    'handbook/company/go-to-market-operations.md': 'eashaw',
+    'handbook/company/brand.md': 'mike-j-thomas',
 
     // 🫧 Other brandfronts
     'README.md': 'mikermcneil',// « GitHub brandfront
     'tools/fleetctl-npm/README.md': 'mikermcneil',// « NPM brandfront (npmjs.com/package/fleetctl)
 
     // 🌐 Repo automation and change control settings
-    'CODEOWNERS': 'sampfluger88',
-    'website/config/custom.js': 'sampfluger88',
-    '.gitignore': 'sampfluger88',// « what files should not be checked in?
-
-    // 🌐 Handbook
-    //'handbook': 'mikermcneil', Covered in CODEOWNERS (#16972 2024-02-19)
+    'CODEOWNERS': 'ireedy',
+    'website/config/custom.js': 'eashaw',
+    '.gitignore': 'lukeheath',// « what files should not be checked in?
 
 
     // 🌐 GitHub issue templates
-    '.github/ISSUE_TEMPLATE': 'sampfluger88',
+    '.github/ISSUE_TEMPLATE': 'ireedy',
 
     // 💝 Fleet-maintained apps
-    'ee/maintained-apps/inputs': 'mostlikelee',
-    'ee/maintained-apps/outputs': 'eugkuo',
+    'ee/maintained-apps/inputs': 'allenhouchins',
   },
 
-  // FUTURE: Support DRIs for confidential and other repos (except see other note above about a consolidated way to do it, to reduce these 4-6 config keys into one)
+  /***************************************************************************
+  *                                                                          *
+  * Same as above, but for fleetdm/confidential.  (Paths without a DRI here  *
+  * fall back to the CODEOWNERS file in fleetdm/confidential.)               *
+  *                                                                          *
+  ***************************************************************************/
+  confidentialGithubRepoDRIByPath: {// fleetdm/confidential
+    '.github/ISSUE_TEMPLATE/fasttrack.md': 'zayhanlon',
+    '.github/workflows': 'lukeheath',
+    '.github/workflows/market-research-check.yml': 'mikermcneil',// « rebuilds and checks the market research explorer, DMs the build on Slack
+    '.github/workflows/market-research-revenue.yml': 'mikermcneil',// « weekly Fleet revenue pull from Salesforce for the market research
+  },
 
 
   //  ███╗   ███╗ █████╗ ██╗███╗   ██╗████████╗ █████╗ ██╗███╗   ██╗███████╗██████╗ ███████╗
@@ -214,33 +247,46 @@ module.exports.custom = {
   githubRepoMaintainersByPath: {// fleetdm/fleet
 
     // Code for core product and integrations
-    'ee/tools/puppet': ['lukeheath', 'gillespi314', 'mna', 'georgekarrv'],
     'tools/api': ['lukeheath', 'georgekarrv', 'sharon-fdm'],//« Scripts for interacting with the Fleet API
 
     // Reference, config surface, built-in queries, API, and other documentation
     'docs': ['rachaelshaw', 'noahtalerman', 'eashaw'],// (default for docs)
     'docs/01-Using-Fleet/standard-query-library/standard-query-library.yml': ['rachaelshaw', 'noahtalerman', 'eashaw'],// (standard query library)
-    '/docs/get-started/faq': ['ksatter', 'ddribeiro', 'zayhanlon'],
-    'docs/REST API/rest-api.md': ['rachaelshaw', 'lukeheath'],// (standard query library)
-    'schema': ['eashaw'],// (Osquery table schema)
-    'ee/cis': ['lukeheath', 'sharon-fdm', 'lucasmrod', 'rachelElysia', 'rachaelshaw'],
+    '/docs/get-started/faq': ['rynsatterlee', 'ddribeiro', 'zayhanlon'],
+    'docs/solutions': ['ddribeiro', 'allenhouchins'],
+    'docs/mdm-commands.yml': ['mikermcneil', 'noahtalerman'],// (MDM commands library on fleetdm.com/mdm-commands)
+    'docs/integrations.yml': ['allenhouchins', 'eashaw'],// (Integrations directory on fleetdm.com/integrations)
+    'docs/API/rest-api.md': ['rachaelshaw', 'noahtalerman', 'lukeheath'],// (REST API reference)
+    'schema': ['eashaw', 'lukeheath'],// (Osquery table schema)
+    'docs/solutions/cis': ['lukeheath', 'sharon-fdm', 'lucasmrod', 'rachelElysia', 'rachaelshaw', 'noahtalerman'],
+    'server/api_endpoints/api_endpoints.yml': ['rachaelshaw', 'noahtalerman'],// « API endpoint display names in the Fleet UI (API-only users)
 
     // Fleet's internal IT and security (+dogfooding)
     'it-and-security': ['allenhouchins'],
 
     // Articles and release notes
     'CHANGELOG.md': ['mikermcneil', 'noahtalerman', 'lukeheath'],
-    'articles': ['mike-j-thomas', 'eashaw', 'mikermcneil', 'rachaelshaw', 'lukeheath'],
-    'website/assets/images/articles': ['mike-j-thomas', 'eashaw', 'mikermcneil'],
+    'articles': ['mike-j-thomas', 'eashaw', 'mikermcneil', 'rachaelshaw', 'lukeheath', 'allenhouchins', 'noahtalerman'],
+    'website/assets/images/articles': ['mike-j-thomas', 'eashaw', 'mikermcneil', 'allenhouchins'],
 
     // Website (fleetdm.com)
     'website': ['mikermcneil', 'eashaw'],// (default for website)
     'website/views': ['eashaw', 'mike-j-thomas'],
+    'website/views/emails/newsletter': ['eashaw', 'mike-j-thomas', 'allenhouchins'],
     'website/generators': 'eashaw',
     'website/assets': 'eashaw',
+    'website/assets/js/pages': ['eashaw','mike-j-thomas'],
+    'website/assets/styles': ['eashaw','mike-j-thomas'],
+    'website/assets/images': ['eashaw','mike-j-thomas','allenhouchins'],
+    'website/assets/videos': ['eashaw','mike-j-thomas'],
+    'website/assets/pdfs': ['eashaw','mike-j-thomas'],
     'website/package.json': 'eashaw',
     'website/config/routes.js': ['eashaw', 'mike-j-thomas'],// (for managing website URLs)
     'website/config/policies.js': ['eashaw', 'mikermcneil'],// (for adding new pages and managing permissions)
+    'website/api/controllers': ['eashaw', 'mike-j-thomas'],
+    'website/api/controllers/landing-pages': ['eashaw', 'mike-j-thomas', 'thomcrowe'],
+    'website/api/controllers/webhooks/receive-from-clay.js': ['eashaw','sampfluger88'],
+    'website/api/helpers/salesforce': ['eashaw','sampfluger88'],
 
     // 🫧 Vulnerability dashboard
     'ee/vulnerability-dashboard': ['eashaw', 'mikermcneil'],// (catch-all)
@@ -249,8 +295,14 @@ module.exports.custom = {
     'ee/vulnerability-dashboard/config/routes.js': 'eashaw',
     'ee/vulnerability-dashboard/package.json': 'eashaw',
 
-    // 🫧 Bulk operations dashboard
-    'ee/bulk-operations-dashboard': 'eashaw',
+    // 🫧 Fleet agent downloader app
+    'ee/fleet-agent-downloader': 'eashaw',
+
+    // FMA and icons
+    'frontend/pages/SoftwarePage/components/icons': 'allenhouchins',
+    'ee/maintained-apps': 'allenhouchins',
+    'cmd/maintained-apps/validate': 'allenhouchins',
+    'pkg/patch_policy': 'allenhouchins',
 
     // Other brandfronts
     'README.md': ['mikermcneil', 'mike-j-thomas', 'lukeheath'],//« github brandfront (github.com/fleetdm/fleet)
@@ -267,37 +319,55 @@ module.exports.custom = {
     '.github/workflows/deploy-vulnerability-dashboard.yml': ['eashaw','mikermcneil'],// (vulnerabiltiy dashboard deploy script)
     '.github/workflows/test-vulnerability-dashboard-changes.yml': ['eashaw','mikermcneil'],//« vulnerabiltiy dashboard CI test script
     '.github/workflows': ['lukeheath', 'mikermcneil'],//« CI/CD workflows & misc GitHub Actions. Note that some are also addressed more specifically below in relevant sections)
+    '.github/workflows/dogfood-automated-policy-updates.yml': 'allenhouchins',
+    '.github/workflows/dogfood-gitops.yml': 'allenhouchins',
+    // Read-only FMA validation workflows and their helper scripts (not ingest/sync, which push changes and open PRs)
+    '.github/workflows/test-fma-darwin.yml': 'allenhouchins',
+    '.github/workflows/test-fma-darwin-pr-only.yml': 'allenhouchins',
+    '.github/workflows/test-fma-darwin-validate.yml': 'allenhouchins',
+    '.github/workflows/test-fma-windows.yml': 'allenhouchins',
+    '.github/workflows/test-fma-windows-pr-only.yml': 'allenhouchins',
+    '.github/workflows/test-fma-windows-validate.yml': 'allenhouchins',
+    '.github/workflows/validate-maintained-apps-inputs.yml': 'allenhouchins',
+    '.github/scripts/partition-fma-apps.sh': 'allenhouchins',
+    '.github/scripts/detect-new-fmas-in-pr.sh': 'allenhouchins',
+    '.github/scripts/filter-apps-json.sh': 'allenhouchins',
 
     // Repo automation and change control settings
-    'CODEOWNERS': ['mikermcneil', 'sampfluger88', 'lukeheath'],// (« for changing who reviews is automatically requested from for given paths)
-    'website/config/custom.js': ['eashaw', 'mikermcneil', 'lukeheath', 'sampfluger88'],// (« for changing whose changes automatically approve and unfreeze relevant PRs changing given paths)
+    'CODEOWNERS': ['mikermcneil', 'sampfluger88', 'lukeheath', 'ireedy'],// (« for changing who reviews is automatically requested from for given paths)
+    'website/config/custom.js': ['eashaw', 'mikermcneil', 'lukeheath', 'sampfluger88', 'ireedy'],// (« for changing whose changes automatically approve and unfreeze relevant PRs changing given paths)
 
     // Handbook
     'handbook/README.md': 'mikermcneil', // See https://github.com/fleetdm/fleet/pull/13195
     'handbook/company': 'mikermcneil',
-    'handbook/company/open-positions.yml': ['sampfluger88','mikermcneil'],
-    'handbook/company/communications.md': ['sampfluger88','mikermcneil'],
-    'handbook/company/leadership.md': ['sampfluger88','mikermcneil'],
-    'handbook/digital-experience': ['sampfluger88','mikermcneil'],
-    'handbook/finance': ['sampfluger88','mikermcneil'],
-    'handbook/sales': ['sampfluger88','mikermcneil'],
-    'handbook/marketing': ['sampfluger88','mikermcneil'],
-    'handbook/customer-success': ['sampfluger88','mikermcneil'],
+    'handbook/ceo': 'mikermcneil',
+    'handbook/company/brand.md': ['mikermcneil', 'mike-j-thomas'],
+    'handbook/company/product-maturity-assessment.md': ['mikermcneil','noahtalerman','allenhouchins'],
+    'handbook/company/open-positions.yml': ['sampfluger88', 'mikermcneil', 'ireedy'],
+    'handbook/company/communications.md': ['mikermcneil', 'ireedy', 'sampfluger88'],
+    'handbook/company/writing.md': ['mike-j-thomas', 'mikermcneil', 'sampfluger88'],
+    'handbook/company/go-to-market-operations.md': ['sampfluger88', 'mikermcneil'],
+    'handbook/company/leadership.md': ['sampfluger88', 'mikermcneil', 'ireedy'],
+    'handbook/it': ['sampfluger88', 'mikermcneil', 'allenhouchins'],
+    'handbook/finance': ['sampfluger88', 'mikermcneil', 'rfoo2015'],
+    'handbook/sales': ['sampfluger88', 'mikermcneil'],
+    'handbook/marketing': ['sampfluger88', 'mikermcneil', 'allenhouchins'],
+    'handbook/customer-success': ['sampfluger88', ' mikermcneil', 'zayhanlon'],
 
     // 🫧 Pricing and features and dev process
     'handbook/company/pricing-features-table.yml': ['noahtalerman', 'mikermcneil'],
     'handbook/company/testimonials.yml': ['eashaw', 'mike-j-thomas', 'zayhanlon'],
 
     // Dev process
-    'handbook/company/product-groups.md': ['lukeheath','noahtalerman','sampfluger88','mikermcneil'],
+    'handbook/company/product-groups.md': ['lukeheath', 'noahtalerman', 'sampfluger88', 'mikermcneil'],
     'handbook/engineering': ['sampfluger88', 'lukeheath'],
     'handbook/product-design': ['sampfluger88', 'noahtalerman'],
 
     // GitHub issue templates
-    '.github/ISSUE_TEMPLATE': ['mikermcneil', 'lukeheath', 'sampfluger88'],
-    '.github/ISSUE_TEMPLATE/bug-report.md': ['xpkoala','noahtalerman'],
-    '.github/ISSUE_TEMPLATE/feature-request.md': ['xpkoala','noahtalerman'],
-    '.github/ISSUE_TEMPLATE/release-qa.md': ['xpkoala','noahtalerman'],
+    '.github/ISSUE_TEMPLATE': ['mikermcneil', 'sampfluger88'],
+    '.github/ISSUE_TEMPLATE/bug-report.md': ['lukeheath', 'xpkoala','noahtalerman'],
+    '.github/ISSUE_TEMPLATE/feature-request.md': ['lukeheath', 'xpkoala', 'noahtalerman'],
+    '.github/ISSUE_TEMPLATE/release-qa.md': ['lukeheath', 'xpkoala', 'noahtalerman'],
   },
 
   confidentialGithubRepoMaintainersByPath: {// fleetdm/confidential
@@ -305,10 +375,28 @@ module.exports.custom = {
     // Config as code for infrastructure, internal security and IT use cases, and more.
     'mdm_profiles': ['lukeheath'],//« for dogfood.fleetdm.com, this is the required OS settings applied to contributor Macs
     'vpn': ['rfairburn', 'lukeheath'],// « for managing VPN rules for accessing customer and Fleet Sandbox infrastructure
-    '.github/workflows': ['sampfluger88', 'lukeheath'],//« CI/CD workflows
+    '.github/workflows': ['lukeheath'],//« CI/CD workflows
+    '.github/workflows/market-research-check.yml': 'mikermcneil',// « rebuilds and checks the market research explorer, DMs the build on Slack
+    '.github/workflows/market-research-revenue.yml': 'mikermcneil',// « weekly Fleet revenue pull from Salesforce for the market research
+    '.github/workflows/market-research-*': 'mikermcneil',// « weekly Fleet revenue pull from Salesforce for the market research
+    '.claude': ['lukeheath','allenhouchins','mikermcneil'],//« Claude Code skills and settings
+    '.claude-plugin': ['lukeheath','allenhouchins','mikermcneil'],
+
+    // Issue templates
+    '.github/ISSUE_TEMPLATE/3-sale.md': ['zayhanlon','sampfluger88','ireedy'],
+    '.github/ISSUE_TEMPLATE/2-expansion.md': ['zayhanlon', 'sampfluger88'],
+    '.github/ISSUE_TEMPLATE/9-renewal.md': ['zayhanlon', 'sampfluger88'],
+    '.github/ISSUE_TEMPLATE/prepare-event.md': ['allenhouchins', 'sampfluger88'],
+    '.github/ISSUE_TEMPLATE/technical-evaluation.md': ['harrisonravazzolo', 'sampfluger88'],
+    '.github/ISSUE_TEMPLATE/solutions-consulting-task.md': ['harrisonravazzolo'],
+    '.github/ISSUE_TEMPLATE/new-nfr-request.yml': ['harrisonravazzolo'],
+    '.github/ISSUE_TEMPLATE/fasttrack.md': ['zayhanlon', 'ireedy', 'ddribeiro', 'mikermcneil'],
+
+    // GTM
+    'go-to-market': ['eashaw','sampfluger88'],
 
     // Repo automation and change control settings
-    'CODEOWNERS': ['mikermcneil', 'sampfluger88', 'lukeheath'],
+    'CODEOWNERS': ['mikermcneil', 'sampfluger88', 'lukeheath', 'ireedy'], // (« for changing who reviews is automatically requested from for given paths)
     '.gitignore': ['lukeheath', 'rfairburn', 'sampfluger88'],// « what files should not be checked in?
     'free-for-all': '*',//« Folder that any fleetie (core team member, not consultants) can push to, willy-nilly
 
@@ -331,7 +419,7 @@ module.exports.custom = {
   //
   // The version of osquery to use when generating schema docs
   // (both in Fleet's query console and on fleetdm.com)
-  versionOfOsquerySchemaToUseWhenGeneratingDocumentation: '5.17.0',
+  versionOfOsquerySchemaToUseWhenGeneratingDocumentation: '5.24.1',
 
 
   //  ███╗   ███╗██╗███████╗ ██████╗
@@ -377,38 +465,82 @@ module.exports.custom = {
     'yahoo.co.uk',     'yahoo.com',    'yahoo.com.ar',     'yahoo.com.au',
     'yahoo.com.br',    'yahoo.com.mx', 'yahoo.com.sg',     'yahoo.de',
     'yahoo.es',        'yahoo.fr',     'yahoo.in',         'yahoo.it',
-    'yandex.ru',       'ymail.com',    'zoho.com',         'zonnet.nl'
+    'yandex.ru',       'ymail.com',    'zoho.com',         'zonnet.nl',
+    'email.tst',
   ],
 
-  // For website signups & contact form submissions:
+  // For website signups & "Talk to us" form submissions:
   bannedEmailDomainsForWebsiteSubmissions: [
+    'email.tst',
+    'example.com',
     'gmail.com',
+    'hotmail.ca',
+    'hotmail.co.uk',
+    'hotmail.com',
+    'icloud.com',
+    'live.com',
+    'mac.com',
+    'mail.com',
+    'mail.ru',
+    'me.com',
+    'msn.com',
+    'outlook.com',
+    'proton.com',
+    'proton.me',
+    'protonmail.com',
+    'qq.com',
     'yahoo.com',
     'yahoo.co.uk',
-    'hotmail.com',
-    'hotmail.co.uk',
-    'hotmail.ca',
-    'outlook.com',
-    'icloud.com',
-    'proton.me',
-    'live.com',
     'yandex.ru',
     'ymail.com',
-    'qq.com',
   ],
+
+  // For contact form submissions.
+  // Note: We're using a separate list for the contact form because we previously allowed signups/license dispenser purchases with a personal email address.
+  bannedEmailDomainsForContactFormSubmissions: [
+    'email.tst',
+    'example.com',
+  ],
+
+  /***************************************************************************
+   *                                                                          *
+   * GitHub Projects configuration for engineering metrics                    *
+   *                                                                          *
+   ***************************************************************************/
+  githubProjectsV2: {
+    projects: {
+      orchestration: 71,
+      mdm: 58,
+      software: 70,
+      'security-compliance': 97
+    },
+    excludeWeekends: true
+  },
+
+  // Docsearch search-only public key.
+  algoliaPublicKey: 'f3c02b646222734376a5e94408d6fead',// [?]: https://docsearch.algolia.com/docs/legacy/faq/#can-i-share-the-apikey-in-my-repo
 
   // Zapier:
   // zapierWebhookSecret: '…',
 
   // Contact form:
   // slackWebhookUrlForContactForm: '…',
+  // slackWebhookUrlForNewlyCreatedOppts: '…',
 
   // GitHub bot:
   // githubAccessToken: '…',
   // githubBotWebhookSecret: '…',
   // slackWebhookUrlForGithubBot: '…',
   // mergeFreezeAccessToken: '…',
+
+  // Metrics:
+  // engMetricsGcpServiceAccountKey: '…',
   // datadogApiKey: '…',
+
+  // Usage statistics Google sheet:
+  // usageStatisticsServiceAccountEmailAddress: '…',
+  // usageStatisticsServiceAccountPrivateKey: '…',
+  // usageStatisticsSpreadsheetId: '…',
 
   // For receive-from-customer-fleet-instance webhook.
   // customerWorkspaceOneBaseUrl: '…',
@@ -424,6 +556,42 @@ module.exports.custom = {
   // Deal registration form
   // dealRegistrationContactEmailAddress: '…',
 
-  //…
+  // Apply form
+  // applicationReplyEmailAddress: '…',
+
+  // Render instance trials
+  // renderOwnerId: '…',
+  // renderApiToken: '…',
+  // renderInstancePoolSize: 10,
+  // renderInstanceSesSecretId: '…',
+  // renderInstanceSesSecretKey: '…',
+
+  // Microsoft compliance proxy
+  // compliancePartnerClientId: '…',
+  // compliancePartnerClientSecret: '…',
+
+  // Google conditional access proxy
+  // googleConditionalAccessOauthClientId: '…',
+  // googleConditionalAccessOauthClientSecret: '…',
+  // googleConditionalAccessPartnerId: '…',
+  // googleConditionalAccessAllowedOrigins: ['…','…'],
+
+  // Android proxy
+  // androidEnterpriseProjectId: '…',
+  // androidEnterpriseServiceAccountEmailAddress: '…',
+  // androidEnterpriseServiceAccountPrivateKey: '…',
+
+  // VPP proxy
+  // vppProxyAuthenticationPrivateKey: '',
+  // vppProxyAuthenticationPublicKey: '',
+  // vppProxyAuthenticationPassphrase: '',
+  // vppProxyTokenTeamId: '',
+  // vppProxyTokenKeyId: '',
+  // vppProxyTokenPrivateKey: '',
+
+
+  // Eventbrite API
+  // eventbriteOrgId: '',
+  // eventbriteApiToken: '',
 
 };

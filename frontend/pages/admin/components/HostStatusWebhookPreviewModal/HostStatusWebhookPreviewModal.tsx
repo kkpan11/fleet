@@ -1,9 +1,8 @@
 import React from "react";
 
-import { syntaxHighlight } from "utilities/helpers";
-
 import Button from "components/buttons/Button";
 import Modal from "components/Modal";
+import { syntaxHighlight } from "utilities/helpers";
 
 const baseClass = "host-status-webhook-preview-modal";
 
@@ -12,16 +11,16 @@ const getHostStatusPreview = (teamScope?: boolean) => {
     unseen_hosts: 1,
     total_hosts: 2,
     days_unseen: 3,
-    team_id: 123,
+    fleet_id: 123,
   } as Record<string, number>;
 
   if (!teamScope) {
-    delete data.team_id;
+    delete data.fleet_id;
   }
 
   return {
     text:
-      "More than X% of your hosts have not checked into Fleet for more than Y days. You’ve been sent this message because the Host status webhook is enabled in your Fleet instance.",
+      "More than X% of your hosts have not checked into Fleet for more than Y days. You've been sent this message because the Host status webhook is enabled in your Fleet instance.",
     data,
   };
 };
@@ -42,23 +41,19 @@ const HostStatusWebhookPreviewModal = ({
       onEnter={toggleModal}
       className={baseClass}
     >
-      <>
-        <p>
-          An example request sent to your configured <b>Destination URL</b>.
-        </p>
-        <div className={baseClass}>
-          <pre
-            dangerouslySetInnerHTML={{
-              __html: syntaxHighlight(getHostStatusPreview(isTeamScope)),
-            }}
-          />
-        </div>
-        <div className="modal-cta-wrap">
-          <Button type="button" onClick={toggleModal}>
-            Done
-          </Button>
-        </div>
-      </>
+      <p>
+        An example request sent to your configured <b>Destination URL</b>.
+      </p>
+      <pre
+        dangerouslySetInnerHTML={{
+          __html: syntaxHighlight(getHostStatusPreview(isTeamScope)),
+        }}
+      />
+      <div className="modal-cta-wrap">
+        <Button type="button" onClick={toggleModal}>
+          Close
+        </Button>
+      </div>
     </Modal>
   );
 };

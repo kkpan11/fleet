@@ -2,24 +2,26 @@ package orbit_info
 
 import (
 	"context"
+	"runtime/debug"
 	"strconv"
+	"sync"
 	"time"
 
+	"github.com/fleetdm/fleet/v4/client"
 	"github.com/fleetdm/fleet/v4/orbit/pkg/build"
 	orbit_table "github.com/fleetdm/fleet/v4/orbit/pkg/table"
 	"github.com/fleetdm/fleet/v4/orbit/pkg/token"
-	"github.com/fleetdm/fleet/v4/server/service"
 	"github.com/osquery/osquery-go/plugin/table"
 )
 
 // Extension implements an extension table that provides info about Orbit.
 type Extension struct {
 	startTime       time.Time
-	orbitClient     *service.OrbitClient
+	orbitClient     *client.OrbitClient
 	orbitChannel    string
 	osquerydChannel string
 	desktopChannel  string
-	dektopVersion   string
+	desktopVersion  string
 	trw             *token.ReadWriter
 	scriptsEnabled  func() bool
 	updateURL       string
@@ -28,7 +30,7 @@ type Extension struct {
 var _ orbit_table.Extension = (*Extension)(nil)
 
 func New(
-	orbitClient *service.OrbitClient, orbitChannel, osquerydChannel, desktopChannel string, desktopVersion string, trw *token.ReadWriter,
+	orbitClient *client.OrbitClient, orbitChannel, osquerydChannel, desktopChannel string, desktopVersion string, trw *token.ReadWriter,
 	startTime time.Time, scriptsEnabled func() bool,
 	updateURL string,
 ) *Extension {
@@ -38,7 +40,7 @@ func New(
 		orbitChannel:    orbitChannel,
 		osquerydChannel: osquerydChannel,
 		desktopChannel:  desktopChannel,
-		dektopVersion:   desktopVersion,
+		desktopVersion:  desktopVersion,
 		trw:             trw,
 		scriptsEnabled:  scriptsEnabled,
 		updateURL:       updateURL,
@@ -64,6 +66,7 @@ func (o Extension) Columns() []table.ColumnDefinition {
 		table.BigIntColumn("uptime"),
 		table.IntegerColumn("scripts_enabled"),
 		table.TextColumn("update_url"),
+		table.TextColumn("macadmins_osquery_extension_version"),
 	}
 }
 
@@ -105,9 +108,36 @@ func (o Extension) GenerateFunc(_ context.Context, _ table.QueryContext) ([]map[
 		"orbit_channel":       o.orbitChannel,
 		"osqueryd_channel":    o.osquerydChannel,
 		"desktop_channel":     o.desktopChannel,
-		"desktop_version":     o.dektopVersion,
+		"desktop_version":     o.desktopVersion,
 		"uptime":              strconv.FormatInt(int64(time.Since(o.startTime).Seconds()), 10),
 		"scripts_enabled":     strconv.FormatInt(boolToInt(o.scriptsEnabled()), 10),
 		"update_url":          o.updateURL,
+
+		"macadmins_osquery_extension_version": macadminsExtensionVersion(),
 	}}, nil
+}
+
+const macadminsExtensionModule = "github.com/macadmins/osquery-extension"
+
+// macadminsExtensionVersion returns the version of the Mac Admins extension module
+// compiled into this binary, or "" if the build info doesn't have it.
+var macadminsExtensionVersion = sync.OnceValue(func() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return ""
+	}
+	return moduleVersion(info, macadminsExtensionModule)
+})
+
+func moduleVersion(info *debug.BuildInfo, path string) string {
+	for _, dep := range info.Deps {
+		if dep.Path != path {
+			continue
+		}
+		if dep.Replace != nil && dep.Replace.Version != "" {
+			return dep.Replace.Version
+		}
+		return dep.Version
+	}
+	return ""
 }

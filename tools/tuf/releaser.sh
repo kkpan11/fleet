@@ -7,14 +7,14 @@
 set -e
 
 clean_up () {
+    local status=$?; set +e # Keep the release's status, and attempt every removal even if one fails.
     echo "Cleaning up directories..."
 
     # Make sure (best effort) to remove the keys after we are done.
     rm -rf "$KEYS_DIRECTORY"
     rm -rf "$ARTIFACTS_DOWNLOAD_DIRECTORY"
     rm -rf "$GO_TOOLS_DIRECTORY"
-    ARG=$?
-    exit $ARG
+    exit $status
 }
 
 setup () {
@@ -53,7 +53,7 @@ setup () {
     # Passphrases need to be exported for use by `fleetctl updates` commands.
     #
 
-    if [[ $ACTION == "release-to-edge" ]] || [[ $ACTION == "promote-edge-to-stable"  ]]; then
+    if [[ $ACTION == "release-to-edge" ]] || [[ $ACTION == "promote-edge-to-stable" ]] || [[ $ACTION == "release-swiftDialog-to-stable" ]] || [[ $ACTION == "release-windows-sign-in-to-stable" ]]; then
         FLEET_TARGETS_PASSPHRASE=$(op read "op://$TARGETS_PASSPHRASE_1PASSWORD_PATH")
         export FLEET_TARGETS_PASSPHRASE
         FLEET_SNAPSHOT_PASSPHRASE=$(op read "op://$SNAPSHOT_PASSPHRASE_1PASSWORD_PATH")
@@ -115,6 +115,49 @@ promote_component_edge_to_stable () {
     popd
 }
 
+update_osquery_schema_and_flags () {
+    version=$1
+
+    GO_TOOLS_DIRECTORY=$(mktemp -d)
+    SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
+    go build -o "$GO_TOOLS_DIRECTORY/replace" "$SCRIPT_DIR/../../tools/tuf/replace"
+
+    pushd "$GIT_REPOSITORY_DIRECTORY"
+    branch_name=update-osquery-schema-v$version
+    git checkout -b "$branch_name"
+
+    # 1. Update the version used to generate the osquery schema in Fleet.
+    pushd website
+    "$GO_TOOLS_DIRECTORY/replace" ./config/custom.js "versionOfOsquerySchemaToUseWhenGeneratingDocumentation: .+\n" "versionOfOsquerySchemaToUseWhenGeneratingDocumentation: '$version',\n"
+    npm install
+    ./node_modules/sails/bin/sails.js run generate-merged-schema
+    popd
+    git add ./website/config/custom.js
+    git add ./schema/osquery_fleet_schema.json
+
+    # 2. Update cli/flags.
+    "$GO_TOOLS_DIRECTORY/replace" ./tools/osquery-agent-options/main.go "osqueryVersion = .+\n" "osqueryVersion = \"$version\"\n"
+    pushd server/fleet/
+    go generate
+    popd
+    git add ./tools/osquery-agent-options/main.go
+    git add ./server/fleet/agent_options_generated.go
+
+    # 3. Update osquery version used for dev/test.
+    "$GO_TOOLS_DIRECTORY/replace" ./tools/tuf/test/create_repository.sh "OSQUERY_VERSION=.+\n" "OSQUERY_VERSION=$version\n"
+    git add ./tools/tuf/test/create_repository.sh
+
+    # 4. Check for manual changes.
+    prompt "Make sure to check for OS-specific osquery flags in $version. If there are any make sure to 'git add' them. See ./tools/osquery-agent-options/README.md"
+
+    # 5. Commit and PR.
+    git commit -m "Update osquery schemas and flags to $version"
+    git push origin "$branch_name"
+    prompt "A PR will be created to update osquery schema and flags."
+    gh pr create -f -B main -t "Update osquery schema and flags to $version"
+    popd
+}
+
 promote_edge_to_stable () {
     cd "$REPOSITORY_DIRECTORY"
     if [[ $COMPONENT == "fleetd" ]]; then
@@ -133,14 +176,13 @@ promote_edge_to_stable () {
 release_fleetd_to_edge () {
     echo "Releasing fleetd to edge..."
     ORBIT_TAG="orbit-v$VERSION"
-    prompt "A tag will be pushed to trigger a Github Action to build desktop and orbit."
-    pushd "$GIT_REPOSITORY_DIRECTORY"
-    git tag "$ORBIT_TAG"
-    git push origin "$ORBIT_TAG"
-    if [[ "$SKIP_PR" != "1" ]]; then
-        create_fleetd_release_pr
+    if [[ "$SKIP_PR_AND_TAG_PUSH" != "1" ]]; then
+        prompt "A tag will be pushed to trigger a Github Action to build desktop and orbit."
+        pushd "$GIT_REPOSITORY_DIRECTORY"
+        git tag "$ORBIT_TAG"
+        git push origin "$ORBIT_TAG"
+        popd
     fi
-    popd
     DESKTOP_ARTIFACT_DOWNLOAD_DIRECTORY="$ARTIFACTS_DOWNLOAD_DIRECTORY/desktop"
     mkdir -p "$DESKTOP_ARTIFACT_DOWNLOAD_DIRECTORY"
     "$GO_TOOLS_DIRECTORY/download-artifacts" desktop \
@@ -194,22 +236,16 @@ create_fleetd_release_pr () {
 
 release_osqueryd_to_edge () {
     echo "Releasing osqueryd to edge..."
-    prompt "A branch and PR for bumping the osquery version will be created."
     BRANCH_NAME=release-osqueryd-v$VERSION
     if [[ "$SKIP_PR_AND_TAG_PUSH" != "1" ]]; then
+        prompt "A branch and PR for bumping the osquery version will be created."
         pushd "$GIT_REPOSITORY_DIRECTORY"
         git checkout -b "$BRANCH_NAME"
         # Update the version used to build osqueryd targets.
         "$GO_TOOLS_DIRECTORY/replace" .github/workflows/generate-osqueryd-targets.yml "OSQUERY_VERSION: .+\n" "OSQUERY_VERSION: $VERSION\n"
-        git add .github/workflows/generate-osqueryd-targets.yml
-        # Update the version used to generate the osquery schema in Fleet.
-        "$GO_TOOLS_DIRECTORY/replace" ./website/config/custom.js "versionOfOsquerySchemaToUseWhenGeneratingDocumentation: .+\n" "versionOfOsquerySchemaToUseWhenGeneratingDocumentation: '$VERSION',\n"
-        git add ./website/config/custom.js
-        pushd website
-        npm install
-        ./node_modules/sails/bin/sails.js run generate-merged-schema
-        popd
-        git add ./schema/osquery_fleet_schema.json
+        # Update the version used to test fleetd changes.
+        "$GO_TOOLS_DIRECTORY/replace" .github/workflows/fleet-and-orbit.yml "OSQUERY_VERSION: .+\n" "OSQUERY_VERSION: $VERSION\n"
+        git add .github/workflows/generate-osqueryd-targets.yml .github/workflows/fleet-and-orbit.yml
         git commit -m "Bump osqueryd version to $VERSION"
         git push origin "$BRANCH_NAME"
         prompt "A PR will be created to trigger a Github Action to build osqueryd."
@@ -278,6 +314,55 @@ release_to_production () {
     echo "Release has been pushed to production!"
     echo "NOTE: You might see some clients failing to upgrade due to some sha256 mismatches."
     echo "These temporary failures are expected because it takes some time for caches to be invalidated (these errors should go away after a few minutes minutes)."
+
+    if [[ $COMPONENT == "fleetd" ]]; then
+        # Match the version as a whole token so e.g. 1.2.3 doesn't match a 1.2.30 milestone.
+        milestones=$(curl -s 'https://api.github.com/repos/fleetdm/fleet/milestones?per_page=100' | jq -c --arg v "$VERSION" '[.[]|select(.title | test("(^|[^0-9.])" + ($v | gsub("\\."; "\\.")) + "($|[^0-9.])"))]')
+        milestone_count=$(jq 'length' <<< "$milestones")
+        milestone_title=""
+        milestone_url=""
+        if [[ $milestone_count == "1" ]]; then
+            milestone_title=$(jq -r '.[0].title' <<< "$milestones")
+            milestone_url=$(jq -r '.[0].html_url' <<< "$milestones")
+        fi
+        prompt "Sleep 5 minutes and trigger workflow to update orbit/TUF.md"
+        # Sleeping 5 minutes to allow for Cloudflare caches to clear.
+        sleep 300
+        gh workflow run "Update documentation of current versions of TUF fleetd components"
+        conclude_fleetd_milestone
+    fi
+}
+
+# Stories must go through confirm and celebrate instead of being closed with the rest of the milestone.
+conclude_fleetd_milestone () {
+    if [[ -z $milestone_title ]]; then
+        if [[ $milestone_count -gt 1 ]]; then
+            echo "Multiple milestones match fleetd $VERSION:"
+            jq -r '.[] | "  \(.title) \(.html_url)"' <<< "$milestones"
+        else
+            echo "No milestone found for fleetd $VERSION."
+        fi
+        prompt "When releasing to stable, conclude the milestone manually following https://fleetdm.com/handbook/engineering#conclude-current-milestone."
+        return
+    fi
+    printf "Is this a stable release? If so, this script will attempt to move %s stories to 'Confirm and celebrate' and close its bugs and sub-tasks now. [yes/no] " "$milestone_title"
+    confirmed=false
+    while read -r word; do
+        if [[ "$word" == "yes" ]]; then
+            confirmed=true
+            printf "\n"
+            break
+        elif [[ "$word" == "no" ]]; then
+            printf "\n"
+            return
+        fi
+    done
+    if [[ $confirmed != true ]]; then
+        return
+    fi
+    echo "Running 'gm milestone view $milestone_title --all-issues --workflow milestone-close' (press q to exit when it finishes)..."
+    (cd "$GIT_REPOSITORY_DIRECTORY/tools/github-manage" && go run ./cmd/gm milestone view "$milestone_title" --all-issues --workflow milestone-close)
+    prompt "Confirm all $milestone_title stories are in 'Confirm and celebrate' on https://github.com/orgs/fleetdm/projects/67, then close the $milestone_url milestone following https://fleetdm.com/handbook/engineering#conclude-current-milestone."
 }
 
 prompt () {
@@ -296,6 +381,18 @@ print_reminder () {
     if [[ $ACTION == "release-to-edge" ]]; then
         if [[ $COMPONENT == "fleetd" ]]; then
             prompt "To smoke test the release make sure to generate and install fleetd with 'fleetctl package [...] --update-url=https://updates-staging.fleetdm.com --update-interval=1m --orbit-channel=edge --desktop-channel=edge' on Linux amd64, Linux arm64, Windows, and macOS."
+            milestone_url=$(curl -s 'https://api.github.com/repos/fleetdm/fleet/milestones?per_page=100' | jq -r ".[]|select(.title | contains(\"$VERSION\")).html_url")
+            echo "Milestone checks:"
+            if [[ -n $milestone_url ]]; then
+                prompt "1. It seems fleetd version $VERSION milestone is: $milestone_url"
+            else
+                prompt "1. fleetd $VERSION has a milestone in https://github.com/fleetdm/fleet/milestones"
+            fi
+            echo "Orbit changes:"
+            cat orbit/changes/*
+            echo 
+            prompt "2. All items above under orbit/changes/ correspond to a Github issue"
+            prompt "3. All items in the $VERSION milestone are in 'Ready for release'"
         elif [[ $COMPONENT == "osqueryd" ]]; then
             prompt "To smoke test the release make sure to generate and install fleetd with 'fleetctl package [...] --update-url=https://updates-staging.fleetdm.com --osqueryd-channel=edge --update-interval=1m' on Linux amd64, Linux arm64, Windows, and macOS."
         fi
@@ -307,6 +404,12 @@ print_reminder () {
         prompt "To smoke test the release make sure to generate and install fleetd with on Linux amd64, Linux arm64, Windows, and macOS. Use 'fleetctl package [...] --update-interval=1m --orbit-channel=edge --desktop-channel=edge' if you are releasing fleetd to 'edge' or 'fleetctl package [...] --update-interval=1m --osqueryd-channel=edge' if you are releasing osquery to 'edge'."
     elif [[ $ACTION == "create-fleetd-release-pr" ]]; then
         :
+    elif [[ $ACTION == "update-osquery-schema" ]]; then
+        :
+    elif [[ $ACTION == "release-swiftDialog-to-stable" ]]; then
+        prompt "We don't have/use edge channel for swiftDialog, so (currently) we can only release to stable."
+    elif [[ $ACTION == "release-windows-sign-in-to-stable" ]]; then
+        prompt "We don't have/use edge channel for windows-sign-in, so (currently) we can only release to stable."
     else
         echo "Unsupported action: $ACTION"
         exit 1
@@ -317,6 +420,66 @@ fleetctl_version_check () {
     echo "Using '$GIT_REPOSITORY_DIRECTORY/build/fleetctl'"
     "$GIT_REPOSITORY_DIRECTORY/build/fleetctl" --version
     prompt "Make sure the fleetctl executable and version are correct."
+}
+
+release_swiftDialog_to_stable () {
+    pushd "$TUF_DIRECTORY"
+    "$GIT_REPOSITORY_DIRECTORY/build/fleetctl" updates add --target "$SWIFT_DIALOG_PATH" --platform macos --name swiftDialog --version "$VERSION" -t stable
+    popd
+}
+
+release_windows_sign_in_to_stable () {
+    echo "Releasing windows-sign-in to stable..."
+    local tag="windows-sign-in-v$VERSION" commit dir amd64_path arm64_path
+    if [[ "$SKIP_PR_AND_TAG_PUSH" != "1" ]]; then
+        prompt "A tag will be pushed to trigger a Github Action to build and sign windows-sign-in."
+        pushd "$GIT_REPOSITORY_DIRECTORY"
+        git tag "$tag"
+        git push origin "$tag"
+        popd
+    fi
+    if ! commit=$(git -C "$GIT_REPOSITORY_DIRECTORY" rev-parse --verify "$tag^{commit}"); then
+        echo "Tag $tag isn't in $GIT_REPOSITORY_DIRECTORY, fetch it first."
+        exit 1
+    fi
+    dir="$ARTIFACTS_DOWNLOAD_DIRECTORY/windows-sign-in"
+    mkdir -p "$dir"
+    "$GO_TOOLS_DIRECTORY/download-artifacts" windows-sign-in \
+        --git-tag "$tag" \
+        --git-commit "$commit" \
+        --output-directory "$dir" \
+        --github-username "$GITHUB_USERNAME" --github-api-token "$GITHUB_TOKEN" \
+        --retry
+    amd64_path="$dir/windows/windows-sign-in.tar.gz"
+    arm64_path="$dir/windows-arm64/windows-sign-in.tar.gz"
+    check_windows_sign_in_arch "$amd64_path" 6486 amd64
+    check_windows_sign_in_arch "$arm64_path" 64aa arm64
+    pushd "$TUF_DIRECTORY"
+    "$GIT_REPOSITORY_DIRECTORY/build/fleetctl" updates add --target "$amd64_path" --platform windows --name windows-sign-in --version "$VERSION" -t stable
+    "$GIT_REPOSITORY_DIRECTORY/build/fleetctl" updates add --target "$arm64_path" --platform windows-arm64 --name windows-sign-in --version "$VERSION" -t stable
+    popd
+}
+
+# Both archives pass the other checks when swapped, so read each binary's PE machine type.
+check_windows_sign_in_arch () {
+    local archive=$1 want=$2 arch=$3 dir file offset bytes
+    dir=$(mktemp -d)
+    if ! tar -xzf "$archive" -C "$dir" windows-sign-in/fleet_credential_provider.dll windows-sign-in/fleet-sign-in-view.exe; then
+        rm -rf "$dir"
+        echo "'$archive' must hold windows-sign-in/fleet_credential_provider.dll and windows-sign-in/fleet-sign-in-view.exe."
+        exit 1
+    fi
+    for file in fleet_credential_provider.dll fleet-sign-in-view.exe; do
+        # PE offset (little-endian) at 0x3C, then "PE\0\0" and the machine type: 64 86 for amd64, 64 aa for arm64.
+        read -r -a bytes <<< "$(od -An -tu1 -j60 -N4 "$dir/windows-sign-in/$file")"
+        offset=$(( ${bytes[0]:-0} + ${bytes[1]:-0} * 256 + ${bytes[2]:-0} * 65536 + ${bytes[3]:-0} * 16777216 ))
+        if [[ $(od -An -tx1 -j"$offset" -N6 "$dir/windows-sign-in/$file" | tr -d ' \n') != "50450000$want" ]]; then
+            rm -rf "$dir"
+            echo "$file in '$archive' isn't a Windows $arch binary."
+            exit 1
+        fi
+    done
+    rm -rf "$dir"
 }
 
 print_reminder
@@ -335,6 +498,37 @@ elif [[ $ACTION == "promote-edge-to-stable" ]]; then
     pull_from_staging
     promote_edge_to_stable
     push_to_staging
+elif [[ $ACTION == "release-swiftDialog-to-stable" ]]; then
+    if [[ -z $SWIFT_DIALOG_PATH ]]; then
+        echo "Missing $SWIFT_DIALOG_PATH"
+        exit 1
+    fi
+
+    if [ ! -f "$SWIFT_DIALOG_PATH" ]; then
+        echo "Path SWIFT_DIALOG_PATH='$SWIFT_DIALOG_PATH' does not exist or is not accessible."
+    fi
+    prompt "Using $SWIFT_DIALOG_PATH"
+
+    trap clean_up EXIT
+    setup
+    fleetctl_version_check
+    pull_from_staging
+    release_swiftDialog_to_stable
+    push_to_staging
+elif [[ $ACTION == "release-windows-sign-in-to-stable" ]]; then
+    for var in VERSION GITHUB_USERNAME GITHUB_TOKEN_1PASSWORD_PATH; do
+        if [[ -z ${!var} ]]; then
+            echo "Missing $var"
+            exit 1
+        fi
+    done
+
+    trap clean_up EXIT
+    setup
+    fleetctl_version_check
+    pull_from_staging
+    release_windows_sign_in_to_stable
+    push_to_staging
 elif [[ $ACTION == "update-timestamp" ]]; then
     trap clean_up EXIT
     setup
@@ -346,6 +540,8 @@ elif [[ $ACTION == "release-to-production" ]]; then
     release_to_production
 elif [[ $ACTION == "create-fleetd-release-pr" ]]; then
     create_fleetd_release_pr
+elif [[ $ACTION == "update-osquery-schema" ]]; then
+    update_osquery_schema_and_flags "$VERSION"
 else
     echo "Unsupported action: $ACTION"
     exit 1

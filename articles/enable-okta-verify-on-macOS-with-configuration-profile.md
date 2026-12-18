@@ -12,24 +12,24 @@ By following these steps, you can automate the deployment of Okta Verify across 
 
 ## Step-by-step instructions
 
-### **Step 1: Install Okta Verify on your hosts**
+### Step 1: Install Okta Verify on your hosts
 
 Okta Verify can be installed:
 
-* As a Volume Purchasing Program (VPP) application, follow [these steps to install VPP apps](https://fleetdm.com/guides/install-vpp-apps-on-macos-using-fleet).
-* As a *.pkg *file download the [installer from Okta](https://help.okta.com/oie/en-us/content/topics/identity-engine/devices/ov-install-options-macos.htm) and [deploy the installer using Fleet](https://fleetdm.com/guides/deploy-security-agents).
+* As a Volume Purchasing Program (VPP) application. Follow [these steps to install VPP apps](https://fleetdm.com/guides/install-app-store-apps).
+* As a package (.pkg) downloaded [from Okta](https://help.okta.com/oie/en-us/content/topics/identity-engine/devices/ov-install-options-macos.htm). [Deploy the installer using Fleet](https://fleetdm.com/guides/deploy-security-agents).
 
 After installing Okta Verify on the host, the device will be registered in Okta.
 
-### **Step 2: Issue a SCEP certificate for management attestation**
+### Step 2: Issue a SCEP certificate for management attestation
 
 The next step to ensure Okta detects the device as managed is to issue a SCEP certificate.
 
-* Follow the instructions on the Okta documentation to [configure a certificate authority](https://help.okta.com/oie/en-us/content/topics/identity-engine/devices/configure-ca-main.htm) using a **static** SCEP challenge.
+* Follow the instructions on the Okta documentation to [configure a certificate authority](https://help.okta.com/oie/en-us/content/topics/identity-engine/devices/configure-ca-main.htm) using a **static** SCEP challenge. If you're using a dynamic challenge, follow this [separate guide](https://fleetdm.com/guides/connect-end-user-to-wifi-with-certificate#okta).
 * In your text editor, copy and paste the following configuration profile and edit the relevant values:
     * `[REPLACE_WITH_CHALLENGE] `with the SCEP challenge you generated in the previous step.
     * `[REPLACE_WITH_URL]`with the URL to your SCEP server.
-    * Adjust the `CN `value according to your organization's needs. You can use any of the [profile variables](https://support.apple.com/en-my/guide/deployment/dep04666af94/1/web/1.0) to uniquely identify your device. In the example `%ComputerName%` `managementAttestation` `%HardwareUUID%,` the certificate Common Name (CN) will contain both the computer name and the hardware UUID.
+    * Adjust the `CN `value according to your organization's needs. You can use any of the [profile variables](https://support.apple.com/en-my/guide/deployment/dep04666af94/1/web/1.0) to uniquely identify your device. In the example `%ComputerName%` `managementAttestation` `%HardwareUUID%` `$FLEET_VAR_CERTIFICATE_RENEWAL_ID`, the certificate Common Name (CN) will contain the computer name, the hardware UUID, and Fleet's renewal ID.
 
 ```xml
 
@@ -77,7 +77,7 @@ The next step to ensure Okta detects the device as managed is to issue a SCEP ce
         	<array>
           	<array>
             	<string>CN</string>
-            	<string>%ComputerName% managementAttestation %HardwareUUID%</string>
+            	<string>%ComputerName% managementAttestation %HardwareUUID% $FLEET_VAR_CERTIFICATE_RENEWAL_ID</string>
           	</array>
         	</array>
       	</array>
@@ -99,14 +99,18 @@ The next step to ensure Okta detects the device as managed is to issue a SCEP ce
 
 > Make sure to use `.mobileconfig` as the file extension
 
+> **Automatic renewal**: the `$FLEET_VAR_CERTIFICATE_RENEWAL_ID` variable in the CN is what enables Fleet to auto-renew this certificate. Include it to opt in; omit it to manage renewal manually (the cert will continue to work, but won't auto-renew before expiry).
+>
+> For most certificate authorities, the variable goes in the OU. Okta is different: it keeps only the CN from the certificate request and drops the OU, so the variable must go in the CN. Fleet only reads the first 255 characters of the CN, so keep the text before the variable short. Verify by decoding an issued cert (Keychain Access → Get Info, or `openssl x509 -text`) and confirming the CN contains `fleet-<profile_uuid>` after deployment.
+
 * Enforce the configuration profile on your hosts. You can follow [this guide on enforcing custom OS settings in Fleet](https://fleetdm.com/guides/custom-os-settings).
-* You can optionally verify the issued certificate by opening Keychain Access on the device or by running a [live query](https://fleetdm.com/guides/get-current-telemetry-from-your-devices-with-live-queries):
+* You can optionally verify the issued certificate by opening Keychain Access on the device or by running a [live report](https://fleetdm.com/guides/get-current-telemetry-from-your-devices-with-live-queries):
 
 ```sql
 SELECT * FROM certificates where common_name like '%managementAttestation%';
 ```
 
-### **Step 3: Configure device management in Okta**
+### Step 3: Configure device management in Okta
 
 With Okta Verify installed and an attestation certificate in place, all left is to configure Okta and the device for device management, useful links from the Okta documentation are:
 
@@ -121,7 +125,7 @@ This guide covered how to install Okta Verify on your macOS hosts, issue a SCEP 
 
 For more detailed information on managing devices and using Okta Verify, explore the Okta documentation and Fleet’s guides to optimize your device management strategy further.
 
-See Fleet's [documentation](https://fleetdm.com/docs/using-fleet) and additional [guides](https://fleetdm.com/guides) for more details on advanced setups, software features, and vulnerability detection.
+See Fleet's [documentation](https://fleetdm.com/docs/) and additional [guides](https://fleetdm.com/guides) for more details on advanced setups, software features, and vulnerability detection.
 
 <meta name="articleTitle" value="Enable Okta Verify on macOS using configuration profile">
 <meta name="authorFullName" value="Roberto Dip">

@@ -10,7 +10,7 @@ import (
 	"strings"
 
 	"github.com/fleetdm/fleet/v4/orbit/pkg/constant"
-	gopsutil_process "github.com/shirou/gopsutil/v3/process"
+	gopsutil_process "github.com/shirou/gopsutil/v4/process"
 )
 
 // ChmodRestrictFile sets the appropriate permissions on a file so it can not be read by everyone
@@ -20,6 +20,23 @@ func ChmodRestrictFile(path string) error {
 		return fmt.Errorf("chmod restrict file: %w", err)
 	}
 	return nil
+}
+
+// CreateRestrictedFile opens path for writing, creating it if needed. It applies ChmodRestrictFile, then truncates.
+func CreateRestrictedFile(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE, constant.DefaultFileMode)
+	if err != nil {
+		return nil, err
+	}
+	if err := ChmodRestrictFile(path); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := f.Truncate(0); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 // ChmodExecutableDirectory sets the appropriate permissions on an executable
@@ -85,10 +102,6 @@ func GetProcessesByName(name string) ([]*gopsutil_process.Process, error) {
 	}
 
 	return foundProcesses, nil
-}
-
-func GetSMBiosUUID() (string, UUIDSource, error) {
-	return "", UUIDSourceInvalid, errors.New("not implemented.")
 }
 
 // RunUpdateQuirks is a no-op on non-windows platforms

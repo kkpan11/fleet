@@ -33,9 +33,9 @@ module.exports = {
     let allBugsCreatedInPastWeek = [];
     let allBugsClosedInPastWeek = [];
     let allBugsReportedByCustomersInPastWeek = [];
+    let daysSinceUnprioritizedBugsWereOpened = [];
     let daysSincePullRequestsWereOpened = [];
     let daysSinceContributorPullRequestsWereOpened = [];
-    let commitToMergeTimesInDays = [];
 
     let allPublicOpenPrs = [];
     let publicPrsMergedInThePastThreeWeeks = [];
@@ -75,10 +75,14 @@ module.exports = {
           allIssuesWithBugLabel = allIssuesWithBugLabel.concat(issuesWithBugLabel);
           // If we received less results than we requested, we've reached the last page of the results.
           return issuesWithBugLabel.length !== NUMBER_OF_RESULTS_REQUESTED;
-        }, 10000);
+        });
 
         // iterate through the allIssuesWithBugLabel array, adding the number
         for (let issue of allIssuesWithBugLabel) {
+          // Exclude bugs that are also labeled "~3rd-party" (i.e. bugs waiting on an external vendor) from bug KPI calculations.
+          if (issue.labels.some(label => label.name === '~3rd-party')) {
+            continue;
+          }
           // Create a date object from the issue's created_at timestamp.
           let issueOpenedOn = new Date(issue.created_at);
           // Get the amount of time this issue has been open in milliseconds.
@@ -97,6 +101,9 @@ module.exports = {
             }
           }
           daysSinceBugsWereOpened.push(timeOpenInDays);
+          if (!issue.labels.some(label => label.name === ':release')) {
+            daysSinceUnprioritizedBugsWereOpened.push(timeOpenInDays);
+          }
         }
 
       },
@@ -133,10 +140,14 @@ module.exports = {
           allIssuesWithBugLabel = allIssuesWithBugLabel.concat(issuesWithBugLabel);
           // Stop when we've received results from the third page.
           return pageNumberForPaginatedResults === 3;
-        }, 10000);
+        });
 
         // iterate through the allIssuesWithBugLabel array, adding the number
         for (let issue of allIssuesWithBugLabel) {
+          // Exclude bugs that are also labeled "~3rd-party" (i.e. bugs waiting on an external vendor) from bug KPI calculations.
+          if (issue.labels.some(label => label.name === '~3rd-party')) {
+            continue;
+          }
           // Create a date object from the issue's closed_at timestamp.
           let issueClosedOn = new Date(issue.closed_at);
           // Get the amount of time this issue has been closed in milliseconds.
@@ -188,28 +199,6 @@ module.exports = {
           return pageNumberForPaginatedResults === 3;
         });
 
-
-        // To get the timestamp of the first commit for each pull request, we'll need to send a request to the commits API endpoint.
-        await sails.helpers.flow.simultaneouslyForEach(publicPrsMergedInThePastThreeWeeks, async (pullRequest)=>{
-          // Create a date object from the PR's merged_at timestamp.
-          let pullRequestMergedOn = new Date(pullRequest.merged_at);
-
-          // Get commits on this PR.
-          // [?] https://docs.github.com/en/rest/commits/commits#list-commits
-          let commitsOnThisPullRequest = await sails.helpers.http.get(pullRequest.commits_url, {}, baseHeaders).retry();
-          if(commitsOnThisPullRequest.length === 0) {
-            sails.log.warn(`A pull request #${pullRequest.number} (${pullRequest.html_url}) was found that has no commits. This PR will be not counted in the commit to merge time metric.`);
-            return;
-          }
-          // Create a new Date from the timestamp of the first commit on this pull request.
-          let firstCommitAt = new Date(commitsOnThisPullRequest[0].commit.author.date); // https://docs.github.com/en/rest/commits/commits#list-commits--code-samples
-          // Get the amount of time this issue has been open in milliseconds.
-          let timeFromCommitToMergeInMS = pullRequestMergedOn - firstCommitAt;
-          // Convert the miliseconds to days and add the value to the daysSincePullRequestsWereOpened array.
-          let timeFromFirstCommitInDays = timeFromCommitToMergeInMS / ONE_DAY_IN_MILLISECONDS;
-          commitToMergeTimesInDays.push(timeFromFirstCommitInDays);
-        });
-
       },
       //   ██████╗ ██████╗ ███████╗███╗   ██╗    ██████╗ ██████╗ ███████╗
       //  ██╔═══██╗██╔══██╗██╔════╝████╗  ██║    ██╔══██╗██╔══██╗██╔════╝
@@ -240,7 +229,7 @@ module.exports = {
           allPublicOpenPrs = allPublicOpenPrs.concat(pullRequests);
           // If we received less results than we requested, we've reached the last page of the results.
           return pullRequests.length !== NUMBER_OF_RESULTS_REQUESTED;
-        }, 10000);
+        });
 
         for (let pullRequest of allPublicOpenPrs) {
           // Create a date object from the PR's created_at timestamp.
@@ -303,6 +292,7 @@ module.exports = {
 
     // Get the averages from the arrays of results.
     let averageNumberOfDaysBugsAreOpenFor = Math.round(_.sum(daysSinceBugsWereOpened) / daysSinceBugsWereOpened.length);
+    let averageDaysUnprioritizedBugsAreOpenFor = Math.round(_.sum(daysSinceUnprioritizedBugsWereOpened) / daysSinceUnprioritizedBugsWereOpened.length);
     let averageDaysContributorPullRequestsAreOpenFor = Math.round(_.sum(daysSinceContributorPullRequestsWereOpened)/daysSinceContributorPullRequestsWereOpened.length);
 
 
@@ -322,7 +312,7 @@ module.exports = {
       let closedAt = new Date(pr.closed_at).getTime();
       let daysOpen = Math.abs(closedAt - openedAt) / ONE_DAY_IN_MILLISECONDS;
       avgDaysOpen = avgDaysOpen + (daysOpen / handbookPrsMergedRecently.length);
-      sails.log.verbose('Processing',pr.head.repo.name,':: #'+pr.number,'open '+daysOpen+' days', 'rolling avg now '+avgDaysOpen);
+      sails.log.verbose('Processing',pr.base.repo.name,':: #'+pr.number,'open '+daysOpen+' days', 'rolling avg now '+avgDaysOpen);
       return avgDaysOpen;
     }, 0);
     // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
@@ -334,9 +324,9 @@ module.exports = {
       averageDaysContributorPullRequestsAreOpenFor,
       averageNumberOfDaysBugsAreOpenFor,
       allBugs32DaysOrOlder.length,
-      allBugsClosedInPastWeek.length,
+      allBugsReportedByCustomersInPastWeek.length,
       allBugsCreatedInPastWeek.length,
-      allBugsReportedByCustomersInPastWeek.length,);
+      allBugsClosedInPastWeek.length);
 
     // Log the results
     sails.log(`
@@ -347,6 +337,17 @@ module.exports = {
 
     Note: Copy the values above, then paste into Google KPI sheet and select "Split text to columns" to split the values into separate columns.
 
+    JSON for automation:
+    ---------------------------
+    ${JSON.stringify({
+    prOpenTimeDays: averageDaysContributorPullRequestsAreOpenFor,
+    bugOpenTimeDays: averageNumberOfDaysBugsAreOpenFor,
+    bugsOpen32DaysOrOlder: allBugs32DaysOrOlder.length,
+    newCustomerReportedBugs: allBugsReportedByCustomersInPastWeek.length,
+    newBugs: allBugsCreatedInPastWeek.length,
+    bugsClosed: allBugsClosedInPastWeek.length,
+  })}
+
     Pull requests:
     ---------------------------
     Average open time: ${averageDaysContributorPullRequestsAreOpenFor} days.
@@ -356,6 +357,8 @@ module.exports = {
     Bugs:
     ---------------------------
     Average open time (all bugs): ${averageNumberOfDaysBugsAreOpenFor} days.
+
+    Average open time (unprioritized bugs): ${averageDaysUnprioritizedBugsAreOpenFor} days.
 
     Number of open issues with the "bug" label in fleetdm/fleet: ${daysSinceBugsWereOpened.length}
 
@@ -377,4 +380,5 @@ module.exports = {
   }
 
 };
+
 

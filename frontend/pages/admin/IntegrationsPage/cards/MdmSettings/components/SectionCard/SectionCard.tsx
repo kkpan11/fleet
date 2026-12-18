@@ -1,15 +1,15 @@
+import classnames from "classnames";
 import React from "react";
 
 import Card from "components/Card";
 import Icon from "components/Icon";
 import { IconNames } from "components/icons";
-import classnames from "classnames";
 
 const baseClass = "section-card";
 
 interface ISectionCardProps {
   children: React.ReactNode;
-  header?: string;
+  header?: React.ReactNode;
   iconName?: IconNames;
   cta?: JSX.Element;
   className?: string;

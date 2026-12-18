@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
-	"errors"
 	"flag"
 	"net/http"
 	"sync/atomic"
@@ -22,15 +21,22 @@ import (
 type LiveQueryResultsHandler struct {
 	errors  chan error
 	results chan fleet.DistributedQueryResult
+	done    chan struct{}
 	totals  atomic.Value // real type: targetTotals
 	status  atomic.Value // real type: campaignStatus
 }
 
 func NewLiveQueryResultsHandler() *LiveQueryResultsHandler {
 	return &LiveQueryResultsHandler{
-		errors:  make(chan error),
+		errors:  make(chan error, 1),
 		results: make(chan fleet.DistributedQueryResult),
+		done:    make(chan struct{}),
 	}
+}
+
+// Done returns a read channel that is closed when the live query websocket stream terminates.
+func (h *LiveQueryResultsHandler) Done() <-chan struct{} {
+	return h.done
 }
 
 // Errors returns a read channel that includes any errors returned by the
@@ -74,7 +80,7 @@ func (c *Client) LiveQueryWithContext(
 		QuerySQL: query,
 		Selected: distributedQueryCampaignTargetsByIdentifiers{Labels: labels, Hosts: hostIdentifiers},
 	}
-	verb, path := "POST", "/api/latest/fleet/queries/run_by_identifiers"
+	verb, path := "POST", "/api/latest/fleet/reports/run_by_identifiers"
 	var responseBody createDistributedQueryCampaignResponse
 	err := c.authenticatedRequest(req, verb, path, &responseBody)
 	if err != nil {
@@ -85,15 +91,15 @@ func (c *Client) LiveQueryWithContext(
 	dialer := &websocket.Dialer{
 		Proxy:            http.ProxyFromEnvironment,
 		HandshakeTimeout: 45 * time.Second,
-		TLSClientConfig:  &tls.Config{InsecureSkipVerify: c.insecureSkipVerify},
+		TLSClientConfig:  &tls.Config{InsecureSkipVerify: c.InsecureSkipVerify},
 	}
 
-	wssURL := *c.baseURL
+	wssURL := *c.BaseURL
 	wssURL.Scheme = "wss"
 	if flag.Lookup("test.v") != nil {
 		wssURL.Scheme = "ws"
 	}
-	wssURL.Path = c.urlPrefix + "/api/latest/fleet/results/websocket"
+	wssURL.Path = c.URLPrefix + "/api/latest/fleet/results/websocket"
 	// Ensure custom headers (set by config) are added to websocket request
 	headers := make(http.Header)
 	for k, v := range c.customHeaders {
@@ -127,6 +133,7 @@ func (c *Client) LiveQueryWithContext(
 
 	resHandler := NewLiveQueryResultsHandler()
 	go func() {
+		defer close(resHandler.done)
 		defer conn.Close()
 		for {
 			msg := struct {
@@ -134,7 +141,7 @@ func (c *Client) LiveQueryWithContext(
 				Data json.RawMessage `json:"data"`
 			}{}
 
-			doneReadingChan := make(chan error)
+			doneReadingChan := make(chan error, 1)
 
 			go func() {
 				doneReadingChan <- conn.ReadJSON(&msg)
@@ -145,13 +152,15 @@ func (c *Client) LiveQueryWithContext(
 				return
 			case err := <-doneReadingChan:
 				if err != nil {
-					resHandler.errors <- ctxerr.Wrap(ctx, err, "receive ws message")
-					if errors.Is(err, websocket.ErrCloseSent) {
-						return
+					if ctx.Err() == nil {
+						select {
+						case resHandler.errors <- ctxerr.Wrap(ctx, err, "receive ws message"):
+						default:
+						}
 					}
+					return
 				}
 			}
-			close(doneReadingChan)
 
 			switch msg.Type {
 			case "result":
@@ -174,6 +183,13 @@ func (c *Client) LiveQueryWithContext(
 					resHandler.errors <- ctxerr.Wrap(ctx, err, "unmarshal status")
 				}
 				resHandler.status.Store(&status)
+
+			case "error":
+				var errMsg string
+				if err := json.Unmarshal(msg.Data, &errMsg); err != nil {
+					errMsg = string(msg.Data)
+				}
+				resHandler.errors <- ctxerr.New(ctx, errMsg)
 
 			default:
 				resHandler.errors <- ctxerr.Errorf(ctx, "unknown msg type %s", msg.Type)

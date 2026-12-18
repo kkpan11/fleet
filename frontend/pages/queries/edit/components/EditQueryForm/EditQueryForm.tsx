@@ -1,98 +1,90 @@
+import { Ace } from "ace-builds";
+import { Location } from "history";
+import { size } from "lodash";
 import React, {
   useState,
   useContext,
   useEffect,
-  KeyboardEvent,
   useCallback,
   useMemo,
 } from "react";
-import { InjectedRouter } from "react-router";
 import { useQuery } from "react-query";
-
-import { pull, size } from "lodash";
-import classnames from "classnames";
+import { InjectedRouter } from "react-router";
 import { useDebouncedCallback } from "use-debounce";
-import { IAceEditor } from "react-ace/lib/types";
-import ReactTooltip from "react-tooltip";
 
-import { COLORS } from "styles/var/colors";
-
-import PATHS from "router/paths";
-
+import Button from "components/buttons/Button";
+import RevealButton from "components/buttons/RevealButton";
+import CustomLink from "components/CustomLink";
+import Checkbox from "components/forms/fields/Checkbox";
+// @ts-ignore
+import Dropdown from "components/forms/fields/Dropdown";
+// @ts-ignore
+import InputField from "components/forms/fields/InputField";
+import Slider from "components/forms/fields/Slider";
+import {
+  validateQuery,
+  EMPTY_QUERY_ERR,
+} from "components/forms/validators/validate_query";
+import GitOpsModeTooltipWrapper from "components/GitOpsModeTooltipWrapper";
+import Icon from "components/Icon/Icon";
+import LogDestinationIndicator from "components/LogDestinationIndicator";
+import PageDescription from "components/PageDescription";
+import Spinner from "components/Spinner";
+import SQLEditor from "components/SQLEditor";
+import { DropdownTargetLabelSelector } from "components/TargetLabelSelector";
+import {
+  getCustomTargetOptions,
+  getLabelsRequiredError,
+  LabelScope,
+} from "components/TargetLabelSelector/labelScopes";
+import TooltipWrapper from "components/TooltipWrapper";
 import { AppContext } from "context/app";
 import { QueryContext } from "context/query";
-import { NotificationContext } from "context/notification";
-
-import {
-  addGravatarUrlToResource,
-  getCustomDropdownOptions,
-  secondsToDhms,
-} from "utilities/helpers";
-import {
-  FREQUENCY_DROPDOWN_OPTIONS,
-  MIN_OSQUERY_VERSION_OPTIONS,
-  LOGGING_TYPE_OPTIONS,
-  INVALID_PLATFORMS_REASON,
-  INVALID_PLATFORMS_FLASH_MESSAGE,
-  DEFAULT_USE_QUERY_OPTIONS,
-} from "utilities/constants";
-import { getPathWithQueryParams } from "utilities/url";
-
 import usePlatformCompatibility from "hooks/usePlatformCompatibility";
 import usePlatformSelector from "hooks/usePlatformSelector";
-
-import { getErrorReason, IApiError } from "interfaces/errors";
+import { CommaSeparatedPlatformString } from "interfaces/platform";
 import {
   ISchedulableQuery,
-  ICreateQueryRequestBody,
+  ICreateQueryFormData,
   QueryLoggingOption,
 } from "interfaces/schedulable_query";
-import { CommaSeparatedPlatformString } from "interfaces/platform";
-
-import queryAPI from "services/entities/queries";
+import PATHS from "router/paths";
 import labelsAPI, {
   getCustomLabels,
   ILabelsSummaryResponse,
 } from "services/entities/labels";
+import {
+  FREQUENCY_DROPDOWN_OPTIONS,
+  MIN_OSQUERY_VERSION_OPTIONS,
+  LOGGING_TYPE_OPTIONS,
+  DEFAULT_USE_QUERY_OPTIONS,
+  MAX_ENTITY_CHAR_LENGTH,
+} from "utilities/constants";
+import { getCustomDropdownOptions, secondsToDhms } from "utilities/helpers";
+import { getPathWithQueryParams } from "utilities/url";
 
-import Avatar from "components/Avatar";
-import SQLEditor from "components/SQLEditor";
-// @ts-ignore
-import validateQuery from "components/forms/validators/validate_query";
-import Button from "components/buttons/Button";
-import RevealButton from "components/buttons/RevealButton";
-import Checkbox from "components/forms/fields/Checkbox";
-// @ts-ignore
-import Dropdown from "components/forms/fields/Dropdown";
-import Slider from "components/forms/fields/Slider";
-import TooltipWrapper from "components/TooltipWrapper";
-import Spinner from "components/Spinner";
-import Icon from "components/Icon/Icon";
-import AutoSizeInputField from "components/forms/fields/AutoSizeInputField";
-import LogDestinationIndicator from "components/LogDestinationIndicator";
-import GitOpsModeTooltipWrapper from "components/GitOpsModeTooltipWrapper";
-import TargetLabelSelector from "components/TargetLabelSelector";
-
-import SaveQueryModal from "../SaveQueryModal";
 import ConfirmSaveChangesModal from "../ConfirmSaveChangesModal";
 import DiscardDataOption from "../DiscardDataOption";
+import SaveAsNewQueryModal from "../SaveAsNewQueryModal";
+import SaveNewQueryModal from "../SaveNewQueryModal";
 
 const baseClass = "edit-query-form";
 
 interface IEditQueryFormProps {
   router: InjectedRouter;
+  location: Location;
   queryIdForEdit: number | null;
   apiTeamIdForQuery?: number;
   currentTeamId?: number;
-  teamNameForQuery?: string;
+  currentTeamName?: string;
   showOpenSchemaActionText: boolean;
   storedQuery: ISchedulableQuery | undefined;
   isStoredQueryLoading: boolean;
   isQuerySaving: boolean;
   isQueryUpdating: boolean;
-  onSubmitNewQuery: (formData: ICreateQueryRequestBody) => void;
+  onSubmitNewQuery: (formData: ICreateQueryFormData) => void;
   onOsqueryTableSelect: (tableName: string) => void;
-  onUpdate: (formData: ICreateQueryRequestBody) => void;
+  onUpdate: (formData: ICreateQueryFormData) => void;
   onOpenSchemaSidebar: () => void;
   renderLiveQueryWarning: () => JSX.Element | null;
   backendValidators: { [key: string]: string };
@@ -104,22 +96,44 @@ interface IEditQueryFormProps {
 
 const validateQuerySQL = (query: string) => {
   const errors: { [key: string]: string } = {};
-  const { error: queryError, valid: queryValid } = validateQuery(query);
+  const { error: queryError, isValid: queryValid } = validateQuery(query);
 
   if (!queryValid) {
-    errors.query = queryError;
+    // queryError should be truthy at this point
+    errors.query = queryError ?? "Invalid query";
   }
 
   const valid = !size(errors);
   return { valid, errors };
 };
 
+// getLabelsForScope returns customLabels when scope === selectedCustomTarget,
+// and an empty slice otherwise.
+const getLabelsForScope = (
+  isPremiumTier: boolean | undefined,
+  selectedTargetType: string,
+  selectedCustomTarget: string,
+  selectedLabels: Record<string, boolean>,
+  scope: LabelScope
+): string[] | undefined => {
+  if (!isPremiumTier) {
+    return undefined;
+  }
+  if (selectedTargetType !== "Custom" || selectedCustomTarget !== scope) {
+    return [];
+  }
+  return Object.entries(selectedLabels)
+    .filter(([, selected]) => selected)
+    .map(([labelName]) => labelName);
+};
+
 const EditQueryForm = ({
   router,
+  location,
   queryIdForEdit,
   apiTeamIdForQuery,
   currentTeamId,
-  teamNameForQuery,
+  currentTeamName,
   showOpenSchemaActionText,
   storedQuery,
   isStoredQueryLoading,
@@ -156,15 +170,12 @@ const EditQueryForm = ({
     setLastEditedQueryObserverCanRun,
     setLastEditedQueryFrequency,
     setLastEditedQueryAutomationsEnabled,
-    setLastEditedQueryPlatforms,
     setLastEditedQueryMinOsqueryVersion,
     setLastEditedQueryLoggingType,
     setLastEditedQueryDiscardData,
     setEditingExistingQuery,
   } = useContext(QueryContext);
-
   const {
-    currentUser,
     isOnlyObserver,
     isGlobalObserver,
     isTeamMaintainerOrTeamAdmin,
@@ -175,29 +186,35 @@ const EditQueryForm = ({
     isAnyTeamObserverPlus,
     config,
     isPremiumTier,
+    isFreeTier,
   } = useContext(AppContext);
-  const { renderFlash } = useContext(NotificationContext);
 
-  const savedQueryMode = !!queryIdForEdit;
-  const disabledLiveQuery = config?.server_settings.live_query_disabled;
+  const isExistingQuery = !!queryIdForEdit;
+  const disabledLiveQuery = config?.server_settings.live_reporting_disabled;
   const gitOpsModeEnabled = config?.gitops.gitops_mode_enabled;
 
   const [errors, setErrors] = useState<{ [key: string]: any }>({}); // string | null | undefined or boolean | undefined
-  // NOTE: SaveQueryModal is only being used to create a new query in this component.
-  // It's easy to confuse with other names like promptSaveQuery, promptSaveAsNewQuery, etc.,
-  // which are used in connection with existing (i.e. previously saved) queries rather
-  // than new queries. Consider renaming some things to distinguish the various flows.
-  const [showSaveQueryModal, setShowSaveQueryModal] = useState(false);
+  // handles saving a copy of an existing query as a new query
+  const [showSaveAsNewQueryModal, setShowSaveAsNewQueryModal] = useState(false);
+
+  // handles saving a brand new query
+  const [showSaveNewQueryModal, setShowSaveNewQueryModal] = useState(false);
   const [showQueryEditor, setShowQueryEditor] = useState(
     isObserverPlus || isAnyTeamObserverPlus || false
   );
-  const [isEditingName, setIsEditingName] = useState(false);
-  const [isEditingDescription, setIsEditingDescription] = useState(false);
-  const [isSaveAsNewLoading, setIsSaveAsNewLoading] = useState(false);
   const [showAdvancedOptions, setShowAdvancedOptions] = useState(false);
   const [queryWasChanged, setQueryWasChanged] = useState(false);
   const [selectedTargetType, setSelectedTargetType] = useState("");
+  const [platformError, setPlatformError] = useState<string | null>(null);
+  const [showLabelsError, setShowLabelsError] = useState(false);
+  const [selectedCustomTarget, setSelectedCustomTarget] = useState<LabelScope>(
+    "labelsIncludeAny"
+  );
   const [selectedLabels, setSelectedLabels] = useState({});
+  const customTargetOptions = useMemo(
+    () => getCustomTargetOptions({ entity: "report", isPremiumTier }),
+    [isPremiumTier]
+  );
 
   const platformSelector = usePlatformSelector(
     lastEditedQueryPlatforms,
@@ -206,29 +223,65 @@ const EditQueryForm = ({
     undefined,
     undefined
   );
+  const updateQueryData = {
+    name: lastEditedQueryName.trim(),
+    description: lastEditedQueryDescription,
+    query: lastEditedQueryBody,
+    platform: platformSelector
+      .getSelectedPlatforms()
+      .join(",") as CommaSeparatedPlatformString,
+    observer_can_run: lastEditedQueryObserverCanRun,
+    interval: lastEditedQueryFrequency,
+    automations_enabled: lastEditedQueryAutomationsEnabled,
+    min_osquery_version: lastEditedQueryMinOsqueryVersion,
+    logging: lastEditedQueryLoggingType,
+    discard_data: lastEditedQueryDiscardData,
+    labels_include_any: getLabelsForScope(
+      isPremiumTier,
+      selectedTargetType,
+      selectedCustomTarget,
+      selectedLabels,
+      "labelsIncludeAny"
+    ),
+    labels_include_all: getLabelsForScope(
+      isPremiumTier,
+      selectedTargetType,
+      selectedCustomTarget,
+      selectedLabels,
+      "labelsIncludeAll"
+    ),
+  };
 
   useEffect(() => {
-    setSelectedTargetType(
-      storedQuery?.labels_include_any?.length && isPremiumTier
-        ? "Custom"
-        : "All hosts"
+    const includeAnyLabels = storedQuery?.labels_include_any ?? [];
+    const includeAllLabels = storedQuery?.labels_include_all ?? [];
+    const hasAnyScope =
+      isPremiumTier && (includeAnyLabels.length || includeAllLabels.length);
+
+    setSelectedTargetType(hasAnyScope ? "Custom" : "All hosts");
+    setSelectedCustomTarget(
+      includeAllLabels.length ? "labelsIncludeAll" : "labelsIncludeAny"
     );
+    const activeLabels = includeAllLabels.length
+      ? includeAllLabels
+      : includeAnyLabels;
     setSelectedLabels(
-      storedQuery?.labels_include_any?.reduce((acc, label) => {
+      activeLabels.reduce((acc, label) => {
         return {
           ...acc,
           [label.name]: true,
         };
       }, {}) || {}
     );
-  }, [storedQuery]);
+  }, [storedQuery, isPremiumTier]);
 
   const {
     data: { labels } = { labels: [] },
     isFetching: isFetchingLabels,
   } = useQuery<ILabelsSummaryResponse, Error>(
     ["custom_labels"],
-    () => labelsAPI.summary(),
+    // All-teams queries can only be assigned global labels
+    () => labelsAPI.summary(currentTeamId, true),
     {
       ...DEFAULT_USE_QUERY_OPTIONS,
       enabled: isPremiumTier,
@@ -240,34 +293,52 @@ const EditQueryForm = ({
   const platformCompatibility = usePlatformCompatibility();
   const { setCompatiblePlatforms } = platformCompatibility;
 
-  const debounceSQL = useDebouncedCallback((sql: string) => {
-    const { errors: newErrors } = validateQuerySQL(sql);
-
-    setErrors({
-      ...newErrors,
-    });
-  }, 500);
-
   queryIdForEdit = queryIdForEdit || 0;
 
+  // Compute compatibility once the stored query lands. On-change updates
+  // happen in onChangeQuery; syntax validation runs on blur / submit, not
+  // on every keystroke, so incomplete SQL doesn't flash "Syntax error".
   useEffect(() => {
     if (!isStoredQueryLoading && queryIdForEdit === lastEditedQueryId) {
       setCompatiblePlatforms(lastEditedQueryBody);
+      // Surface a syntax error in the stored query as soon as it loads.
+      if (lastEditedQueryBody?.trim()) {
+        const { errors: loadErrors } = validateQuerySQL(lastEditedQueryBody);
+        setErrors((prev) => ({
+          ...prev,
+          query: loadErrors.query ?? undefined,
+        }));
+      }
     }
-    debounceSQL(lastEditedQueryBody);
-  }, [lastEditedQueryBody, lastEditedQueryId, isStoredQueryLoading]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [queryIdForEdit, lastEditedQueryId, isStoredQueryLoading]);
 
-  const toggleSaveQueryModal = () => {
-    setShowSaveQueryModal(!showSaveQueryModal);
+  const validateSqlOnBlur = (sql: string) => {
+    const { errors: newErrors } = validateQuerySQL(sql);
+    setErrors((prev) => ({ ...prev, query: newErrors.query ?? undefined }));
+  };
+
+  // Also validate 3s after the user stops typing, so a stale pause surfaces
+  // an error without flashing mid-token. Blur / submit still fire immediately.
+  const debounceValidateSql = useDebouncedCallback((sql: string) => {
+    const { errors: newErrors } = validateQuerySQL(sql);
+    setErrors((prev) => ({ ...prev, query: newErrors.query ?? undefined }));
+  }, 3000);
+
+  const toggleSaveNewQueryModal = () => {
+    setShowSaveNewQueryModal(!showSaveNewQueryModal);
   };
 
   const toggleConfirmSaveChangesModal = () => {
     setShowConfirmSaveChangesModal(!showConfirmSaveChangesModal);
   };
 
-  const onLoad = (editor: IAceEditor) => {
+  const toggleSaveAsNewQueryModal = () => {
+    setShowSaveAsNewQueryModal(!showSaveAsNewQueryModal);
+  };
+
+  const onLoad = (editor: Ace.Editor) => {
     editor.setOptions({
-      enableLinking: true,
       enableMultiselect: false, // Disables command + click creating multiple cursors
     });
 
@@ -287,16 +358,15 @@ const EditQueryForm = ({
   const onChangeQuery = (sqlString: string) => {
     setQueryWasChanged(true);
     setLastEditedQueryBody(sqlString);
+    setCompatiblePlatforms(sqlString);
+    // Clear any existing syntax error immediately on change — the 3s debounce
+    // will re-add it if the query is still invalid once the user stops typing.
+    if (errors.query) {
+      setErrors({ ...errors, query: undefined });
+    }
+    debounceValidateSql(sqlString);
   };
 
-  const onInputKeypress = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key.toLowerCase() === "enter" && !event.shiftKey) {
-      event.preventDefault();
-      event.currentTarget.blur();
-      setIsEditingName(false);
-      setIsEditingDescription(false);
-    }
-  };
   const frequencyOptions = useMemo(
     () =>
       getCustomDropdownOptions(
@@ -321,7 +391,25 @@ const EditQueryForm = ({
       ...selectedLabels,
       [labelName]: value,
     });
+    if (value) {
+      setShowLabelsError(false);
+    }
   };
+
+  const hasSelectedLabel = Object.entries(selectedLabels).some(
+    ([, v]) => v === true
+  );
+  const labelsRequired = selectedTargetType === "Custom" && !hasSelectedLabel;
+  const labelsError =
+    showLabelsError && labelsRequired
+      ? getLabelsRequiredError(selectedCustomTarget)
+      : null;
+
+  useEffect(() => {
+    if (platformSelector.isAnyPlatformSelected) {
+      setPlatformError(null);
+    }
+  }, [platformSelector.isAnyPlatformSelected]);
 
   const onChangeSelectFrequency = useCallback(
     (value: number) => {
@@ -348,181 +436,72 @@ const EditQueryForm = ({
     [setLastEditedQueryLoggingType]
   );
 
-  const promptSaveAsNewQuery = () => (
-    evt: React.MouseEvent<HTMLButtonElement>
-  ) => {
+  const handleSaveQuery = () => (evt: React.MouseEvent<HTMLButtonElement>) => {
     evt.preventDefault();
 
-    if (savedQueryMode && !lastEditedQueryName) {
-      return setErrors({
-        ...errors,
-        name: "Query name must be present",
-      });
-    }
+    const { valid, errors: newErrs } = validateQuerySQL(lastEditedQueryBody);
+    // Syntax errors don't block Save; only an empty query does.
+    const queryBlocked = !valid && newErrs.query === EMPTY_QUERY_ERR;
 
-    let valid = true;
-    const { valid: isValidated } = validateQuerySQL(lastEditedQueryBody);
-
-    valid = isValidated;
-
-    if (valid) {
-      const newPlatformString = platformSelector
-        .getSelectedPlatforms()
-        .join(",") as CommaSeparatedPlatformString;
-
-      setIsSaveAsNewLoading(true);
-      const apiProps = {
-        description: lastEditedQueryDescription,
-        query: lastEditedQueryBody,
-        team_id: apiTeamIdForQuery,
-        observer_can_run: lastEditedQueryObserverCanRun,
-        interval: lastEditedQueryFrequency,
-        automations_enabled: lastEditedQueryAutomationsEnabled,
-        platform: newPlatformString,
-        min_osquery_version: lastEditedQueryMinOsqueryVersion,
-        logging: lastEditedQueryLoggingType,
-        labels_include_any:
-          selectedTargetType === "Custom"
-            ? Object.entries(selectedLabels)
-                .filter(([, selected]) => selected)
-                .map(([labelName]) => labelName)
-            : [],
-      };
-      queryAPI
-        .create({
-          name: lastEditedQueryName,
-          ...apiProps,
-        })
-        .then((response: { query: ISchedulableQuery }) => {
-          setIsSaveAsNewLoading(false);
-          router.push(
-            getPathWithQueryParams(PATHS.QUERY_DETAILS(response.query.id), {
-              team_id: response.query.team_id,
-            })
-          );
-          renderFlash("success", `Successfully added query.`);
-        })
-        .catch((createError: { data: IApiError }) => {
-          const createErrorReason = getErrorReason(createError);
-          if (createErrorReason.includes("already exists")) {
-            queryAPI
-              .create({
-                name: `Copy of ${lastEditedQueryName}`,
-                ...apiProps,
-              })
-              .then((response: { query: ISchedulableQuery }) => {
-                setIsSaveAsNewLoading(false);
-                router.push(
-                  getPathWithQueryParams(PATHS.EDIT_QUERY(response.query.id), {
-                    team_id: apiTeamIdForQuery,
-                  })
-                );
-                renderFlash(
-                  "success",
-                  `Successfully added query as "Copy of ${lastEditedQueryName}".`
-                );
-              })
-              .catch((createCopyError: { data: IApiError }) => {
-                if (
-                  getErrorReason(createCopyError).includes("already exists")
-                ) {
-                  let teamErrorText;
-                  if (apiTeamIdForQuery !== 0) {
-                    if (teamNameForQuery) {
-                      teamErrorText = `the ${teamNameForQuery} team`;
-                    } else {
-                      teamErrorText = "this team";
-                    }
-                  } else {
-                    teamErrorText = "all teams";
-                  }
-                  renderFlash(
-                    "error",
-                    `A query called "Copy of ${lastEditedQueryName}" already exists for ${teamErrorText}.`
-                  );
-                }
-                setIsSaveAsNewLoading(false);
-              });
-          } else if (createErrorReason.includes(INVALID_PLATFORMS_REASON)) {
-            setIsSaveAsNewLoading(false);
-            renderFlash("error", INVALID_PLATFORMS_FLASH_MESSAGE);
-          } else {
-            setIsSaveAsNewLoading(false);
-            renderFlash("error", "Could not create query. Please try again.");
-          }
-        });
-    }
-  };
-
-  const promptSaveQuery = () => (evt: React.MouseEvent<HTMLButtonElement>) => {
-    evt.preventDefault();
-
-    if (savedQueryMode && !lastEditedQueryName) {
-      return setErrors({
-        ...errors,
-        name: "Query name must be present",
-      });
-    }
-
-    let valid = true;
-    const { valid: isValidated } = validateQuerySQL(lastEditedQueryBody);
-
-    valid = isValidated;
-
-    if (valid) {
-      if (!savedQueryMode) {
-        platformSelector.setSelectedPlatforms(
-          platformCompatibility.getCompatiblePlatforms()
-        );
-        setShowSaveQueryModal(true);
-      } else {
-        const newPlatformString = platformSelector
-          .getSelectedPlatforms()
-          .join(",") as CommaSeparatedPlatformString;
-
-        onUpdate({
-          // name should already be trimmed at this point due to associated onBlurs, but this
-          // doesn't hurt
-          name: lastEditedQueryName.trim(),
-          description: lastEditedQueryDescription,
-          query: lastEditedQueryBody,
-          observer_can_run: lastEditedQueryObserverCanRun,
-          interval: lastEditedQueryFrequency,
-          automations_enabled: lastEditedQueryAutomationsEnabled,
-          platform: newPlatformString,
-          min_osquery_version: lastEditedQueryMinOsqueryVersion,
-          logging: lastEditedQueryLoggingType,
-          discard_data: lastEditedQueryDiscardData,
-          labels_include_any:
-            selectedTargetType === "Custom"
-              ? Object.entries(selectedLabels)
-                  .filter(([, selected]) => selected)
-                  .map(([labelName]) => labelName)
-              : [],
-        });
+    if (!isExistingQuery) {
+      if (queryBlocked) {
+        setErrors({ ...errors, query: newErrs.query });
+        return;
       }
+      platformSelector.setSelectedPlatforms(
+        platformCompatibility.getCompatiblePlatforms()
+      );
+      setShowSaveNewQueryModal(true);
+      return;
     }
+
+    // Existing report: collect name, platform, labels and query errors in one
+    // pass so all three inline errors surface at once (not just name).
+    const nameInvalid = !lastEditedQueryName.trim();
+    const hasPlatform = platformSelector.isAnyPlatformSelected;
+    setPlatformError(hasPlatform ? null : "Select at least one platform");
+    setShowLabelsError(labelsRequired);
+    if (nameInvalid || queryBlocked) {
+      const nextErrors = { ...errors };
+      if (nameInvalid) nextErrors.name = "Enter a report name";
+      if (queryBlocked) nextErrors.query = newErrs.query;
+      setErrors(nextErrors);
+    }
+    if (nameInvalid || queryBlocked || !hasPlatform || labelsRequired) return;
+
+    onUpdate(updateQueryData);
   };
 
-  const renderAuthor = (): JSX.Element | null => {
-    return storedQuery ? (
-      <>
-        <b>Author</b>
-        <div>
-          <Avatar
-            user={addGravatarUrlToResource({
-              email: storedQuery.author_email,
-            })}
-            size="xsmall"
-          />
-          <span>
-            {storedQuery.author_name === currentUser?.name
-              ? "You"
-              : storedQuery.author_name}
-          </span>
-        </div>
-      </>
-    ) : null;
+  const handleSaveAsNewQuery = () => {
+    const { valid, errors: newErrs } = validateQuerySQL(lastEditedQueryBody);
+    const queryBlocked = !valid && newErrs.query === EMPTY_QUERY_ERR;
+    const hasPlatform = platformSelector.isAnyPlatformSelected;
+    setPlatformError(hasPlatform ? null : "Select at least one platform");
+    setShowLabelsError(labelsRequired);
+    if (queryBlocked) {
+      setErrors({ ...errors, query: newErrs.query });
+    }
+    if (queryBlocked || !hasPlatform || labelsRequired) return;
+    toggleSaveAsNewQueryModal();
+  };
+
+  // Pre-validate before opening the confirm-changes modal so inline errors
+  // (name, query, platforms, labels) aren't hidden behind it.
+  const handleSaveWithConfirm = () => {
+    const { valid, errors: newErrs } = validateQuerySQL(lastEditedQueryBody);
+    const queryBlocked = !valid && newErrs.query === EMPTY_QUERY_ERR;
+    const nameInvalid = !lastEditedQueryName.trim();
+    const hasPlatform = platformSelector.isAnyPlatformSelected;
+    setPlatformError(hasPlatform ? null : "Select at least one platform");
+    setShowLabelsError(labelsRequired);
+    if (nameInvalid || queryBlocked) {
+      const nextErrors = { ...errors };
+      if (nameInvalid) nextErrors.name = "Enter a report name";
+      if (queryBlocked) nextErrors.query = newErrs.query;
+      setErrors(nextErrors);
+    }
+    if (nameInvalid || queryBlocked || !hasPlatform || labelsRequired) return;
+    toggleConfirmSaveChangesModal();
   };
 
   const renderLabelComponent = (): JSX.Element | null => {
@@ -531,11 +510,13 @@ const EditQueryForm = ({
     }
 
     return (
-      <Button variant="text-icon" onClick={onOpenSchemaSidebar}>
-        <>
-          Schema
-          <Icon name="info" size="small" />
-        </>
+      <Button
+        variant="subdued"
+        onClick={onOpenSchemaSidebar}
+        icon="info"
+        iconPosition="right"
+      >
+        Schema
       </Button>
     );
   };
@@ -548,138 +529,95 @@ const EditQueryForm = ({
     return platformCompatibility.render();
   };
 
-  const editName = () => {
-    if (!isEditingName) {
-      setIsEditingName(true);
-    }
-  };
-
-  const queryNameWrapperClass = "query-name-wrapper";
-  const queryNameWrapperClasses = classnames(queryNameWrapperClass, {
-    [`${baseClass}--editing`]: isEditingName,
-  });
-
-  const queryDescriptionWrapperClass = "query-description-wrapper";
-  const queryDescriptionWrapperClasses = classnames(
-    queryDescriptionWrapperClass,
-    {
-      [`${baseClass}--editing`]: isEditingDescription,
-    }
-  );
-
   const renderName = () => {
-    if (savedQueryMode) {
+    if (isExistingQuery) {
       return (
-        <GitOpsModeTooltipWrapper
-          position="right"
-          tipOffset={16}
-          renderChildren={(disableChildren) => {
-            const classes = classnames(queryNameWrapperClasses, {
-              [`${queryNameWrapperClass}--disabled-by-gitops-mode`]: disableChildren,
-            });
-            return (
-              <div
-                className={classes}
-                onFocus={() => setIsEditingName(true)}
-                onBlur={() => setIsEditingName(false)}
-                onClick={editName}
-              >
-                <AutoSizeInputField
-                  name="query-name"
-                  placeholder="Add name"
-                  value={lastEditedQueryName}
-                  inputClassName={`${baseClass}__query-name ${
-                    !lastEditedQueryName ? "no-value" : ""
-                  }`}
-                  maxLength={160}
-                  hasError={errors && errors.name}
-                  onChange={setLastEditedQueryName}
-                  onBlur={() => {
-                    setLastEditedQueryName(lastEditedQueryName.trim());
-                  }}
-                  onKeyPress={onInputKeypress}
-                  isFocused={isEditingName}
-                  disableTabability={disableChildren}
-                />
-                <Icon
-                  name="pencil"
-                  className={`edit-icon ${isEditingName ? "hide" : ""}`}
-                  size="small-medium"
-                />
-              </div>
-            );
+        <InputField
+          name="query-name"
+          label="Name"
+          placeholder="Add name"
+          value={lastEditedQueryName}
+          error={errors && errors.name}
+          onChange={(value: string) => setLastEditedQueryName(value)}
+          onFocus={() => {
+            if (errors.name) {
+              setErrors({ ...errors, name: undefined });
+            }
           }}
+          onBlur={() => {
+            const trimmed = lastEditedQueryName.trim();
+            setLastEditedQueryName(trimmed);
+            if (!trimmed) {
+              setErrors({ ...errors, name: "Enter a report name" });
+            }
+          }}
+          disabled={gitOpsModeEnabled}
+          inputOptions={{ maxLength: MAX_ENTITY_CHAR_LENGTH }}
         />
       );
     }
 
-    return <h1 className={`${baseClass}__query-name no-hover`}>New query</h1>;
-  };
-
-  const editDescription = () => {
-    if (!isEditingDescription) {
-      setIsEditingDescription(true);
-    }
+    return <h1 className={`${baseClass}__query-name no-hover`}>New report</h1>;
   };
 
   const renderDescription = () => {
-    if (savedQueryMode) {
+    if (isExistingQuery) {
       return (
-        <GitOpsModeTooltipWrapper
-          position="right"
-          tipOffset={16}
-          renderChildren={(disableChildren) => {
-            const classes = classnames(queryDescriptionWrapperClasses, {
-              [`${queryDescriptionWrapperClass}--disabled-by-gitops-mode`]: disableChildren,
-            });
-            return (
-              <div
-                className={classes}
-                onFocus={() => setIsEditingDescription(true)}
-                onBlur={() => setIsEditingDescription(false)}
-                onClick={editDescription}
-              >
-                <AutoSizeInputField
-                  name="query-description"
-                  placeholder="Add description"
-                  value={lastEditedQueryDescription}
-                  maxLength={250}
-                  inputClassName={`${baseClass}__query-description ${
-                    !lastEditedQueryDescription ? "no-value" : ""
-                  }`}
-                  onChange={setLastEditedQueryDescription}
-                  onKeyPress={onInputKeypress}
-                  isFocused={isEditingDescription}
-                  disableTabability={disableChildren}
-                />
-                <Icon
-                  name="pencil"
-                  className={`edit-icon ${isEditingDescription ? "hide" : ""}`}
-                  size="small-medium"
-                />
-              </div>
-            );
-          }}
+        <InputField
+          name="query-description"
+          label="Description"
+          placeholder="Add description"
+          value={lastEditedQueryDescription}
+          type="textarea"
+          helpText="What information does your report reveal? (optional)"
+          onChange={(value: string) => setLastEditedQueryDescription(value)}
+          disabled={gitOpsModeEnabled}
         />
       );
     }
     return null;
   };
 
+  const hasSavePermissions =
+    isGlobalAdmin || isGlobalMaintainer || isTeamMaintainerOrTeamAdmin;
+
+  const renderQueryTeam = () => {
+    if (isFreeTier || !currentTeamName) return null;
+
+    if (isExistingQuery) {
+      return hasSavePermissions ? (
+        <p>
+          Editing report for <strong>{currentTeamName}</strong>.
+        </p>
+      ) : (
+        <p>
+          Viewing report for <strong>{currentTeamName}</strong>.
+        </p>
+      );
+    }
+
+    return hasSavePermissions ? (
+      <p>
+        Creating a new report for <strong>{currentTeamName}</strong>.
+      </p>
+    ) : (
+      <p>
+        Running a new report for <strong>{currentTeamName}</strong>.
+      </p>
+    );
+  };
+
   // Observers and observer+ of existing query
   const renderNonEditableForm = (
     <form className={`${baseClass}`}>
-      <div className={`${baseClass}__title-bar`}>
-        <div className="name-description">
-          <h1 className={`${baseClass}__query-name no-hover`}>
-            {lastEditedQueryName}
-          </h1>
-          <p className={`${baseClass}__query-description no-hover`}>
-            {lastEditedQueryDescription}
-          </p>
-        </div>
-        <div className="author">{renderAuthor()}</div>
-      </div>
+      <h1 className={`${baseClass}__query-name no-hover`}>
+        {lastEditedQueryName}
+      </h1>
+      {renderQueryTeam()}
+      <PageDescription
+        className={`${baseClass}__query-description no-hover`}
+        content={lastEditedQueryDescription}
+      />
       {((!isObserverPlus && isGlobalObserver) || !isAnyTeamObserverPlus) && (
         <RevealButton
           isShowing={showQueryEditor}
@@ -692,11 +630,12 @@ const EditQueryForm = ({
       {showQueryEditor && (
         <SQLEditor
           value={lastEditedQueryBody}
+          error={errors.query}
           name="query editor"
           label="Query"
           wrapperClassName={`${baseClass}__text-editor-wrapper`}
           readOnly={
-            (!isObserverPlus && !isAnyTeamObserverPlus) || savedQueryMode
+            (!isObserverPlus && !isAnyTeamObserverPlus) || isExistingQuery
           }
           labelActionComponent={isObserverPlus && renderLabelComponent()}
           wrapEnabled
@@ -709,45 +648,36 @@ const EditQueryForm = ({
         isObserverPlus ||
         isAnyTeamObserverPlus) && (
         <div className={`button-wrap ${baseClass}__button-wrap--new-query`}>
-          <div
-            data-tip
-            data-for="live-query-button"
-            // Tooltip shows when live queries are globally disabled
-            data-tip-disable={!disabledLiveQuery}
+          <TooltipWrapper
+            className="live-query-button-tooltip"
+            tipContent="Live reports are disabled in organization settings."
+            disableTooltip={!disabledLiveQuery}
+            position="top"
+            showArrow
+            tipOffset={8}
+            underline={false}
           >
             <Button
-              className={`${baseClass}__run`}
-              variant="success"
               onClick={() => {
                 router.push(
-                  getPathWithQueryParams(PATHS.LIVE_QUERY(queryIdForEdit), {
+                  getPathWithQueryParams(PATHS.LIVE_REPORT(queryIdForEdit), {
+                    from: "edit",
                     host_id: hostId,
-                    team_id: apiTeamIdForQuery,
+                    fleet_id: apiTeamIdForQuery,
                   })
                 );
               }}
               disabled={disabledLiveQuery}
+              icon="run"
+              iconPosition="right"
             >
-              Live query
+              Live report
             </Button>
-          </div>
-          <ReactTooltip
-            className={`live-query-button-tooltip`}
-            place="top"
-            effect="solid"
-            backgroundColor={COLORS["tooltip-bg"]}
-            id="live-query-button"
-            data-html
-          >
-            Live queries are disabled in organization settings
-          </ReactTooltip>
+          </TooltipWrapper>
         </div>
       )}
     </form>
   );
-
-  const hasSavePermissions =
-    isGlobalAdmin || isGlobalMaintainer || isTeamMaintainerOrTeamAdmin;
 
   const currentlySavingQueryResults =
     storedQuery &&
@@ -793,44 +723,32 @@ const EditQueryForm = ({
 
   // Global admin, any maintainer, any observer+ on new query
   const renderEditableQueryForm = () => {
-    // Save and save as new disabled for query name blank on existing query or sql errors
-    const disableSaveFormErrors =
-      (lastEditedQueryName === "" && !!lastEditedQueryId) ||
-      !!size(errors) ||
-      (savedQueryMode && !platformSelector.isAnyPlatformSelected) ||
-      (selectedTargetType === "Custom" &&
-        !Object.entries(selectedLabels).some(([, value]) => {
-          return value;
-        }));
-
+    // Save stays enabled for any client-side validation error (name, platforms,
+    // labels, empty or invalid query) — click reveals the inline errors via
+    // handleSaveQuery, matching Fleet's form validation pattern.
     return (
       <>
-        <form className={`${baseClass}`} autoComplete="off">
-          <div className={`${baseClass}__title-bar`}>
-            <div className="name-description">
-              {renderName()}
-              {renderDescription()}
+        {/* No submit button, so Enter in the name field would navigate. */}
+        <form
+          className={baseClass}
+          autoComplete="off"
+          onSubmit={(evt) => evt.preventDefault()}
+        >
+          {isExistingQuery ? (
+            <div className={`${baseClass}__page-header`}>
+              <h1 className={`${baseClass}__page-title`}>Edit report</h1>
+              {renderQueryTeam()}
             </div>
-            <div className="author">{savedQueryMode && renderAuthor()}</div>
-          </div>
-          <SQLEditor
-            value={lastEditedQueryBody}
-            error={errors.query}
-            label="Query"
-            labelActionComponent={renderLabelComponent()}
-            name="query editor"
-            onLoad={onLoad}
-            wrapperClassName={`${baseClass}__text-editor-wrapper form-field`}
-            onChange={onChangeQuery}
-            handleSubmit={
-              confirmChanges ? toggleConfirmSaveChangesModal : promptSaveQuery
-            }
-            wrapEnabled
-            focus={!savedQueryMode}
-          />
-          {renderPlatformCompatibility()}
+          ) : (
+            <div className={`${baseClass}__query-name-fleet-name`}>
+              {renderName()}
+              {renderQueryTeam()}
+            </div>
+          )}
+          {isExistingQuery && renderName()}
+          {renderDescription()}
 
-          {savedQueryMode && (
+          {isExistingQuery && (
             <div
               // including `form` class here keeps the children fields subject to the global form
               // children styles
@@ -846,7 +764,17 @@ const EditQueryForm = ({
                 value={lastEditedQueryFrequency}
                 label="Interval"
                 wrapperClassName={`${baseClass}__form-field form-field--frequency`}
-                helpText="This is how often your query collects data."
+                helpText={
+                  <>
+                    Counts time the host is awake. Hosts that sleep will report
+                    after longer intervals of calendar time.{" "}
+                    <CustomLink
+                      url="https://fleetdm.com/guides/reports#schedule-a-report"
+                      text="Learn more"
+                      newTab
+                    />
+                  </>
+                }
               />
               <Slider
                 onChange={() =>
@@ -862,8 +790,8 @@ const EditQueryForm = ({
                       <TooltipWrapper
                         tipContent={
                           <>
-                            Automations and reporting will be paused <br />
-                            for this query until an interval is set.
+                            Automations and reporting will be paused for this
+                            report until an interval is set.
                           </>
                         }
                         position="right"
@@ -885,6 +813,12 @@ const EditQueryForm = ({
                     <b>
                       <LogDestinationIndicator
                         logDestination={config?.logging.result.plugin || ""}
+                        filesystemDestination={
+                          config?.logging.result.config?.result_log_file
+                        }
+                        webhookDestination={
+                          config?.logging.result.config?.result_url
+                        }
                         excludeTooltip
                       />
                     </b>
@@ -897,33 +831,58 @@ const EditQueryForm = ({
                 onChange={(value: boolean) =>
                   setLastEditedQueryObserverCanRun(value)
                 }
-                helpText="Users with the observer role will be able to run this query on hosts where they have access."
+                helpText="Users with the observer role will be able to run this report on hosts where they have access."
               >
                 Observers can run
               </Checkbox>
-              {savedQueryMode && platformSelector.render()}
+              {isExistingQuery && platformSelector.render(platformError)}
               {isPremiumTier && (
-                <TargetLabelSelector
+                <DropdownTargetLabelSelector
                   selectedTargetType={selectedTargetType}
+                  selectedCustomTarget={selectedCustomTarget}
+                  customTargetOptions={customTargetOptions}
+                  onSelectCustomTarget={(val) =>
+                    setSelectedCustomTarget(val as LabelScope)
+                  }
                   selectedLabels={selectedLabels}
                   className={`${baseClass}__target`}
-                  onSelectTargetType={setSelectedTargetType}
+                  onSelectTargetType={(val) => {
+                    setSelectedTargetType(val);
+                    if (val === "All hosts") setShowLabelsError(false);
+                  }}
                   onSelectLabel={onSelectLabel}
                   labels={labels || []}
-                  customHelpText={
-                    <span className="form-field__help-text">
-                      Query will target hosts that <b>have any</b> of these
-                      labels:
-                    </span>
-                  }
+                  labelsError={labelsError}
+                  disableOptions={gitOpsModeEnabled}
                   suppressTitle
                 />
               )}
+            </div>
+          )}
+          <SQLEditor
+            value={lastEditedQueryBody}
+            error={errors.query}
+            label="Query"
+            labelActionComponent={renderLabelComponent()}
+            name="query editor"
+            onLoad={onLoad}
+            wrapperClassName={`${baseClass}__text-editor-wrapper form-field`}
+            onChange={onChangeQuery}
+            onBlur={() => validateSqlOnBlur(lastEditedQueryBody)}
+            handleSubmit={
+              confirmChanges ? toggleConfirmSaveChangesModal : handleSaveQuery
+            }
+            wrapEnabled
+            focus={!isExistingQuery}
+          />
+          {renderPlatformCompatibility()}
+          {isExistingQuery && (
+            <>
               <RevealButton
                 isShowing={showAdvancedOptions}
                 className="advanced-options-toggle"
-                hideText="Hide advanced options"
-                showText="Show advanced options"
+                hideText="Advanced options"
+                showText="Advanced options"
                 caretPosition="after"
                 onClick={toggleAdvancedOptions}
               />
@@ -955,27 +914,12 @@ const EditQueryForm = ({
                   )}
                 </>
               )}
-            </div>
+            </>
           )}
           {renderLiveQueryWarning()}
           <div className={`button-wrap ${baseClass}__button-wrap--new-query`}>
             {hasSavePermissions && (
               <>
-                {savedQueryMode && (
-                  <GitOpsModeTooltipWrapper
-                    renderChildren={(disableChildren) => (
-                      <Button
-                        variant="text-link"
-                        onClick={promptSaveAsNewQuery()}
-                        disabled={disableSaveFormErrors || disableChildren}
-                        className="save-as-new-loading"
-                        isLoading={isSaveAsNewLoading}
-                      >
-                        Save as new
-                      </Button>
-                    )}
-                  />
-                )}
                 <div className={`${baseClass}__button-wrap--save-query-button`}>
                   <GitOpsModeTooltipWrapper
                     tipOffset={8}
@@ -984,10 +928,10 @@ const EditQueryForm = ({
                         className="save-loading"
                         onClick={
                           confirmChanges
-                            ? toggleConfirmSaveChangesModal
-                            : promptSaveQuery()
+                            ? handleSaveWithConfirm
+                            : handleSaveQuery()
                         }
-                        disabled={disableSaveFormErrors || disableChildren}
+                        disabled={disableChildren}
                         isLoading={isQueryUpdating}
                       >
                         Save
@@ -995,17 +939,33 @@ const EditQueryForm = ({
                     )}
                   />
                 </div>
+                {isExistingQuery && (
+                  <GitOpsModeTooltipWrapper
+                    renderChildren={(disableChildren) => (
+                      <Button
+                        variant="secondary"
+                        onClick={handleSaveAsNewQuery}
+                        disabled={disableChildren}
+                      >
+                        Save as new
+                      </Button>
+                    )}
+                  />
+                )}
               </>
             )}
-            <div
-              data-tip
-              data-for="live-query-button"
-              // Tooltip shows when live queries are globally disabled
-              data-tip-disable={!disabledLiveQuery}
+            <TooltipWrapper
+              className="live-query-button-tooltip"
+              tipContent="Live reports are disabled in organization settings."
+              disableTooltip={!disabledLiveQuery}
+              position="top"
+              showArrow
+              tipOffset={8}
+              underline={false}
             >
               <Button
                 className={`${baseClass}__run`}
-                variant="success"
+                variant="secondary"
                 onClick={() => {
                   // calling `setEditingExistingQuery` here prevents
                   // inclusion of `query_id` in the subsequent `run` API call, which prevents counting
@@ -1019,44 +979,49 @@ const EditQueryForm = ({
                     setEditingExistingQuery(true); // Persists edited query data through live query flow
                   }
                   router.push(
-                    getPathWithQueryParams(PATHS.LIVE_QUERY(queryIdForEdit), {
+                    getPathWithQueryParams(PATHS.LIVE_REPORT(queryIdForEdit), {
+                      from: "edit",
                       host_id: hostId,
-                      team_id: currentTeamId,
+                      fleet_id: currentTeamId,
                     })
                   );
                 }}
                 disabled={disabledLiveQuery}
+                icon="run"
+                iconPosition="right"
               >
-                Live query
+                Live report
               </Button>
-            </div>
-            <ReactTooltip
-              className={`live-query-button-tooltip`}
-              place="top"
-              effect="solid"
-              backgroundColor={COLORS["tooltip-bg"]}
-              id="live-query-button"
-              data-html
-            >
-              Live queries are disabled in organization settings
-            </ReactTooltip>
+            </TooltipWrapper>
           </div>
         </form>
-        {showSaveQueryModal && (
-          <SaveQueryModal
+        {showSaveNewQueryModal && (
+          <SaveNewQueryModal
             queryValue={lastEditedQueryBody}
             apiTeamIdForQuery={apiTeamIdForQuery}
             saveQuery={onSubmitNewQuery}
-            toggleSaveQueryModal={toggleSaveQueryModal}
+            toggleSaveNewQueryModal={toggleSaveNewQueryModal}
             backendValidators={backendValidators}
             isLoading={isQuerySaving}
             queryReportsDisabled={queryReportsDisabled}
             platformSelector={platformSelector}
           />
         )}
+        {showSaveAsNewQueryModal && (
+          <SaveAsNewQueryModal
+            router={router}
+            location={location}
+            initialQueryData={{
+              ...updateQueryData,
+              fleet_id: apiTeamIdForQuery,
+            }}
+            hostId={hostId}
+            onExit={toggleSaveAsNewQueryModal}
+          />
+        )}
         {showConfirmSaveChangesModal && (
           <ConfirmSaveChangesModal
-            onSaveChanges={promptSaveQuery()}
+            onSaveChanges={handleSaveQuery()}
             isUpdating={isQueryUpdating}
             onClose={toggleConfirmSaveChangesModal}
             showChangedSQLCopy={showChangedSQLCopy}

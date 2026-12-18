@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,69 +25,57 @@ import (
 // Add
 /////////////////////////////////////////////////////////////////////////////////
 
-type globalPolicyRequest struct {
-	QueryID          *uint    `json:"query_id"`
-	Query            string   `json:"query"`
-	Name             string   `json:"name"`
-	Description      string   `json:"description"`
-	Resolution       string   `json:"resolution"`
-	Platform         string   `json:"platform"`
-	Critical         bool     `json:"critical" premium:"true"`
-	LabelsIncludeAny []string `json:"labels_include_any"`
-	LabelsExcludeAny []string `json:"labels_exclude_any"`
-}
-
-type globalPolicyResponse struct {
-	Policy *fleet.Policy `json:"policy,omitempty"`
-	Err    error         `json:"error,omitempty"`
-}
-
-func (r globalPolicyResponse) Error() error { return r.Err }
-
-func globalPolicyEndpoint(ctx context.Context, request interface{}, svc fleet.Service) (fleet.Errorer, error) {
-	req := request.(*globalPolicyRequest)
-	resp, err := svc.NewGlobalPolicy(ctx, fleet.PolicyPayload{
-		QueryID:          req.QueryID,
-		Query:            req.Query,
-		Name:             req.Name,
-		Description:      req.Description,
-		Resolution:       req.Resolution,
-		Platform:         req.Platform,
-		Critical:         req.Critical,
-		LabelsIncludeAny: req.LabelsIncludeAny,
-		LabelsExcludeAny: req.LabelsExcludeAny,
-	})
-	if err != nil {
-		return globalPolicyResponse{Err: err}, nil
-	}
-	return globalPolicyResponse{Policy: resp}, nil
-}
-
 func (svc Service) NewGlobalPolicy(ctx context.Context, p fleet.PolicyPayload) (*fleet.Policy, error) {
 	if err := svc.authz.Authorize(ctx, &fleet.Policy{}, fleet.ActionWrite); err != nil {
 		return nil, err
 	}
 	vc, ok := viewer.FromContext(ctx)
 	if !ok {
-		return nil, errors.New("user must be authenticated to create team policies")
+		return nil, errors.New("user must be authenticated to create fleet policies")
 	}
+
 	if err := p.Verify(); err != nil {
 		return nil, ctxerr.Wrap(ctx, &fleet.BadRequestError{
 			Message: fmt.Sprintf("policy payload verification: %s", err),
 		})
 	}
+
+	if p.AutomationType != nil {
+		if !p.AutomationType.IsValid() {
+			return nil, ctxerr.Wrap(ctx, &fleet.BadRequestError{Message: fmt.Sprintf("invalid automation_type %q", *p.AutomationType)})
+		}
+		if err := checkPolicyAutomations(nil, nil, []fleet.PolicyAutomation{*p.AutomationType}); err != nil {
+			return nil, ctxerr.Wrap(ctx, err, "check policy automations")
+		}
+		p.WebhooksAndTicketsEnabled = true
+	}
+	if err := svc.checkNewPolicyAutomations(ctx, nil, p); err != nil {
+		return nil, err
+	}
+
+	if (len(p.LabelsIncludeAll) > 0 || len(p.LabelsExcludeAll) > 0 || len(p.LabelsIncludeAny) > 0 || len(p.LabelsExcludeAny) > 0) && !license.IsPremium(ctx) {
+		return nil, fleet.ErrMissingLicense
+	}
+
+	if err := verifyLabelsToAssociate(ctx, svc.ds, nil, slices.Concat(p.LabelsIncludeAny, p.LabelsIncludeAll, p.LabelsExcludeAny, p.LabelsExcludeAll), vc.User); err != nil {
+		return nil, ctxerr.Wrap(ctx, err, "verify labels to associate")
+	}
+
 	policy, err := svc.ds.NewGlobalPolicy(ctx, ptr.Uint(vc.UserID()), p)
 	if err != nil {
 		return nil, ctxerr.Wrap(ctx, err, "storing policy")
 	}
 	// Note: Issue #4191 proposes that we move to SQL transactions for actions so that we can
 	// rollback an action in the event of an error writing the associated activity
+	globalTeamID := int64(-1)
 	if err := svc.NewActivity(
 		ctx,
 		authz.UserFromContext(ctx),
 		fleet.ActivityTypeCreatedPolicy{
-			ID:   policy.ID,
-			Name: policy.Name,
+			ID:       policy.ID,
+			Name:     policy.Name,
+			TeamID:   &globalTeamID,
+			TeamName: nil,
 		},
 	); err != nil {
 		return nil, ctxerr.Wrap(ctx, err, "create activity for global policy creation")
@@ -98,106 +87,32 @@ func (svc Service) NewGlobalPolicy(ctx context.Context, p fleet.PolicyPayload) (
 // List
 /////////////////////////////////////////////////////////////////////////////////
 
-type listGlobalPoliciesRequest struct {
-	Opts fleet.ListOptions `url:"list_options"`
-}
-
-type listGlobalPoliciesResponse struct {
-	Policies []*fleet.Policy `json:"policies,omitempty"`
-	Err      error           `json:"error,omitempty"`
-}
-
-func (r listGlobalPoliciesResponse) Error() error { return r.Err }
-
-func listGlobalPoliciesEndpoint(ctx context.Context, request interface{}, svc fleet.Service) (fleet.Errorer, error) {
-	req := request.(*listGlobalPoliciesRequest)
-	resp, err := svc.ListGlobalPolicies(ctx, req.Opts)
-	if err != nil {
-		return listGlobalPoliciesResponse{Err: err}, nil
-	}
-	return listGlobalPoliciesResponse{Policies: resp}, nil
-}
-
-func (svc Service) ListGlobalPolicies(ctx context.Context, opts fleet.ListOptions) ([]*fleet.Policy, error) {
+func (svc Service) ListGlobalPolicies(ctx context.Context, opts fleet.ListOptions, platform string) ([]*fleet.Policy, error) {
 	if err := svc.authz.Authorize(ctx, &fleet.Policy{}, fleet.ActionRead); err != nil {
 		return nil, err
 	}
 
-	return svc.ds.ListGlobalPolicies(ctx, opts)
-}
-
-/////////////////////////////////////////////////////////////////////////////////
-// Get by id
-/////////////////////////////////////////////////////////////////////////////////
-
-type getPolicyByIDRequest struct {
-	PolicyID uint `url:"policy_id"`
-}
-
-type getPolicyByIDResponse struct {
-	Policy *fleet.Policy `json:"policy"`
-	Err    error         `json:"error,omitempty"`
-}
-
-func (r getPolicyByIDResponse) Error() error { return r.Err }
-
-func getPolicyByIDEndpoint(ctx context.Context, request interface{}, svc fleet.Service) (fleet.Errorer, error) {
-	req := request.(*getPolicyByIDRequest)
-	policy, err := svc.GetPolicyByIDQueries(ctx, req.PolicyID)
-	if err != nil {
-		return getPolicyByIDResponse{Err: err}, nil
-	}
-	return getPolicyByIDResponse{Policy: policy}, nil
-}
-
-func (svc Service) GetPolicyByIDQueries(ctx context.Context, policyID uint) (*fleet.Policy, error) {
-	if err := svc.authz.Authorize(ctx, &fleet.Policy{}, fleet.ActionRead); err != nil {
-		return nil, err
+	if err := fleet.ValidatePolicyPlatformFilter(platform); err != nil {
+		return nil, ctxerr.Wrap(ctx, err)
 	}
 
-	policy, err := svc.ds.Policy(ctx, policyID)
-	if err != nil {
-		return nil, err
-	}
-	if err := svc.populatePolicyInstallSoftware(ctx, policy); err != nil {
-		return nil, ctxerr.Wrap(ctx, err, "populate install_software")
-	}
-	if err := svc.populatePolicyRunScript(ctx, policy); err != nil {
-		return nil, ctxerr.Wrap(ctx, err, "populate run_script")
-	}
-
-	return policy, nil
+	return svc.ds.ListGlobalPolicies(ctx, opts, platform)
 }
 
 // ///////////////////////////////////////////////////////////////////////////////
 // Count
 // ///////////////////////////////////////////////////////////////////////////////
 
-type countGlobalPoliciesRequest struct {
-	ListOptions fleet.ListOptions `url:"list_options"`
-}
-type countGlobalPoliciesResponse struct {
-	Count int   `json:"count"`
-	Err   error `json:"error,omitempty"`
-}
-
-func (r countGlobalPoliciesResponse) Error() error { return r.Err }
-
-func countGlobalPoliciesEndpoint(ctx context.Context, request interface{}, svc fleet.Service) (fleet.Errorer, error) {
-	req := request.(*countGlobalPoliciesRequest)
-	resp, err := svc.CountGlobalPolicies(ctx, req.ListOptions.MatchQuery)
-	if err != nil {
-		return countGlobalPoliciesResponse{Err: err}, nil
-	}
-	return countGlobalPoliciesResponse{Count: resp}, nil
-}
-
-func (svc Service) CountGlobalPolicies(ctx context.Context, matchQuery string) (int, error) {
+func (svc Service) CountGlobalPolicies(ctx context.Context, matchQuery string, platform string) (int, error) {
 	if err := svc.authz.Authorize(ctx, &fleet.Policy{}, fleet.ActionRead); err != nil {
 		return 0, err
 	}
 
-	count, err := svc.ds.CountPolicies(ctx, nil, matchQuery)
+	if err := fleet.ValidatePolicyPlatformFilter(platform); err != nil {
+		return 0, ctxerr.Wrap(ctx, err)
+	}
+
+	count, err := svc.ds.CountPolicies(ctx, nil, matchQuery, fleet.PolicyAutomationTypeNone, platform)
 	if err != nil {
 		return 0, err
 	}
@@ -209,29 +124,11 @@ func (svc Service) CountGlobalPolicies(ctx context.Context, matchQuery string) (
 // Delete
 /////////////////////////////////////////////////////////////////////////////////
 
-type deleteGlobalPoliciesRequest struct {
-	IDs []uint `json:"ids"`
-}
-
-type deleteGlobalPoliciesResponse struct {
-	Deleted []uint `json:"deleted,omitempty"`
-	Err     error  `json:"error,omitempty"`
-}
-
-func (r deleteGlobalPoliciesResponse) Error() error { return r.Err }
-
-func deleteGlobalPoliciesEndpoint(ctx context.Context, request interface{}, svc fleet.Service) (fleet.Errorer, error) {
-	req := request.(*deleteGlobalPoliciesRequest)
-	resp, err := svc.DeleteGlobalPolicies(ctx, req.IDs)
-	if err != nil {
-		return deleteGlobalPoliciesResponse{Err: err}, nil
-	}
-	return deleteGlobalPoliciesResponse{Deleted: resp}, nil
-}
-
 // DeleteGlobalPolicies deletes the given policies from the database.
-// It also deletes the given ids from the failing policies webhook configuration.
 func (svc Service) DeleteGlobalPolicies(ctx context.Context, ids []uint) ([]uint, error) {
+	if err := svc.authz.Authorize(ctx, &fleet.Policy{}, fleet.ActionWrite); err != nil {
+		return nil, err
+	}
 	if len(ids) == 0 {
 		return nil, nil
 	}
@@ -239,36 +136,35 @@ func (svc Service) DeleteGlobalPolicies(ctx context.Context, ids []uint) ([]uint
 	if err != nil {
 		return nil, ctxerr.Wrap(ctx, err, "getting policies by ID")
 	}
-	if err := svc.authz.Authorize(ctx, &fleet.Policy{}, fleet.ActionWrite); err != nil {
-		return nil, err
-	}
 	for _, policy := range policiesByID {
 		if policy.PolicyData.TeamID != nil {
 			return nil, authz.ForbiddenWithInternal(
-				"attempting to delete policy that belongs to team",
+				"attempting to delete policy that belongs to fleet",
 				authz.UserFromContext(ctx),
 				policy,
 				fleet.ActionWrite,
 			)
 		}
 	}
-	if err := svc.removeGlobalPoliciesFromWebhookConfig(ctx, ids); err != nil {
-		return nil, ctxerr.Wrap(ctx, err, "removing global policies from webhook config")
-	}
 	deletedIDs, err := svc.ds.DeleteGlobalPolicies(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
+	// The datastore only marks the policies; the schedule removes their per-host rows and then the policies.
+	svc.TriggerPolicyMembershipCleanup(ctx)
 
 	// Note: Issue #4191 proposes that we move to SQL transactions for actions so that we can
 	// rollback an action in the event of an error writing the associated activity
 	for _, id := range deletedIDs {
+		globalTeamID := int64(-1)
 		if err := svc.NewActivity(
 			ctx,
 			authz.UserFromContext(ctx),
 			fleet.ActivityTypeDeletedPolicy{
-				ID:   id,
-				Name: policiesByID[id].Name,
+				ID:       id,
+				Name:     policiesByID[id].Name,
+				TeamID:   &globalTeamID,
+				TeamName: nil,
 			},
 		); err != nil {
 			return nil, ctxerr.Wrap(ctx, err, "create activity for policy deletion")
@@ -277,58 +173,25 @@ func (svc Service) DeleteGlobalPolicies(ctx context.Context, ids []uint) ([]uint
 	return ids, nil
 }
 
-func (svc Service) removeGlobalPoliciesFromWebhookConfig(ctx context.Context, ids []uint) error {
-	ac, err := svc.ds.AppConfig(ctx)
-	if err != nil {
-		return err
-	}
-	idSet := make(map[uint]struct{})
-	for _, id := range ids {
-		idSet[id] = struct{}{}
-	}
-	n := 0
-	policyIDs := ac.WebhookSettings.FailingPoliciesWebhook.PolicyIDs
-	origLen := len(policyIDs)
-	for i := range policyIDs {
-		if _, ok := idSet[policyIDs[i]]; !ok {
-			policyIDs[n] = policyIDs[i]
-			n++
-		}
-	}
-	if n == origLen {
-		return nil
-	}
-	ac.WebhookSettings.FailingPoliciesWebhook.PolicyIDs = policyIDs[:n]
-	if err := svc.ds.SaveAppConfig(ctx, ac); err != nil {
-		return err
-	}
-	return nil
-}
-
 /////////////////////////////////////////////////////////////////////////////////
 // Modify
 /////////////////////////////////////////////////////////////////////////////////
 
-type modifyGlobalPolicyRequest struct {
-	PolicyID uint `url:"policy_id"`
-	fleet.ModifyPolicyPayload
-}
-
-type modifyGlobalPolicyResponse struct {
-	Policy *fleet.Policy `json:"policy,omitempty"`
-	Err    error         `json:"error,omitempty"`
-}
-
-func (r modifyGlobalPolicyResponse) Error() error { return r.Err }
-
-func modifyGlobalPolicyEndpoint(ctx context.Context, request interface{}, svc fleet.Service) (fleet.Errorer, error) {
-	req := request.(*modifyGlobalPolicyRequest)
-	resp, err := svc.ModifyGlobalPolicy(ctx, req.PolicyID, req.ModifyPolicyPayload)
-	if err != nil {
-		return modifyGlobalPolicyResponse{Err: err}, nil
-	}
-	return modifyGlobalPolicyResponse{Policy: resp}, nil
-}
+const (
+	errPolicyAllFleetsForConditionalAccess               = "\"All fleets\" policy cannot have conditional_access_enabled set"
+	errPolicyAllFleetsForContinuousAutomations           = "\"All fleets\" policy cannot have continuous_automations_enabled set"
+	errPolicyAllFleetsForProfiles                        = "\"All fleets\" policy cannot have profile_uuid set"
+	errPolicyAllFleetsForScripts                         = "\"All fleets\" policy cannot have script_id set"
+	errPolicyAllFleetsForSoftware                        = "\"All fleets\" policy cannot have software_title_id set"
+	errPolicyAllFleetsForSoftwarePackage                 = "\"All fleets\" policy cannot have software_package_id set"
+	errPolicyAllFleetsForPatchOptions                    = "\"All fleets\" policy cannot have force_patch, patch_when_closed, notify_before_patching, or patch_deadline set"
+	errPatchWhenClosedRequiresContinuousAutomations      = "If \"patch_when_closed\" is true, \"continuous_automations_enabled\" can't be set to false."
+	errNotifyBeforePatchingRequiresContinuousAutomations = "If \"notify_before_patching\" is true, \"continuous_automations_enabled\" can't be set to false."
+	errPatchDeadlineRequiresContinuousAutomations        = "If \"patch_deadline\" is true, \"continuous_automations_enabled\" can't be set to false."
+	errPatchOptionsRequireSoftwareAutomation             = "If \"force_patch\", \"patch_when_closed\", \"notify_before_patching\", or \"patch_deadline\" is true, \"automation_type\" must be \"software\"."
+	errPatchPolicyTitleSetRequiresAutomationType         = "\"software_title_id\" can only be set when the policy's \"automation_type\" is \"software\"."
+	errPatchPolicyTitleUnsetRequiresAutomationType       = "\"software_title_id\" can only be null when the policy's \"automation_type\" isn't \"software\"."
+)
 
 func (svc *Service) ModifyGlobalPolicy(ctx context.Context, id uint, p fleet.ModifyPolicyPayload) (*fleet.Policy, error) {
 	return svc.modifyPolicy(ctx, nil, id, p)
@@ -338,21 +201,10 @@ func (svc *Service) ModifyGlobalPolicy(ctx context.Context, id uint, p fleet.Mod
 // Reset automation
 /////////////////////////////////////////////////////////////////////////////////
 
-type resetAutomationRequest struct {
-	TeamIDs   []uint `json:"team_ids" premium:"true"`
-	PolicyIDs []uint `json:"policy_ids"`
-}
-
-type resetAutomationResponse struct {
-	Err error `json:"error,omitempty"`
-}
-
-func (r resetAutomationResponse) Error() error { return r.Err }
-
 func resetAutomationEndpoint(ctx context.Context, request interface{}, svc fleet.Service) (fleet.Errorer, error) {
-	req := request.(*resetAutomationRequest)
+	req := request.(*fleet.ResetAutomationRequest)
 	err := svc.ResetAutomation(ctx, req.TeamIDs, req.PolicyIDs)
-	return resetAutomationResponse{Err: err}, nil
+	return fleet.ResetAutomationResponse{Err: err}, nil
 }
 
 func (svc *Service) ResetAutomation(ctx context.Context, teamIDs, policyIDs []uint) error {
@@ -360,13 +212,12 @@ func (svc *Service) ResetAutomation(ctx context.Context, teamIDs, policyIDs []ui
 	if err != nil {
 		return err
 	}
-	allAutoPolicies := automationPolicies(ac.WebhookSettings.FailingPoliciesWebhook, ac.Integrations.Jira, ac.Integrations.Zendesk)
 	pIDs := make(map[uint]struct{})
 	for _, id := range policyIDs {
 		pIDs[id] = struct{}{}
 	}
 	for _, teamID := range teamIDs {
-		p1, p2, err := svc.ds.ListTeamPolicies(ctx, teamID, fleet.ListOptions{}, fleet.ListOptions{})
+		p1, p2, err := svc.ds.ListTeamPolicies(ctx, teamID, fleet.ListOptions{}, fleet.ListOptions{}, fleet.PolicyAutomationTypeNone, "")
 		if err != nil {
 			return err
 		}
@@ -379,6 +230,7 @@ func (svc *Service) ResetAutomation(ctx context.Context, teamIDs, policyIDs []ui
 	}
 	hasGlobal := false
 	tIDs := make(map[uint]struct{})
+	webhookPolicies := make(map[uint]*uint)
 	for id := range pIDs {
 		p, err := svc.ds.Policy(ctx, id)
 		if err != nil {
@@ -389,18 +241,35 @@ func (svc *Service) ResetAutomation(ctx context.Context, teamIDs, policyIDs []ui
 		} else {
 			tIDs[*p.TeamID] = struct{}{}
 		}
+		if p.WebhooksAndTicketsEnabled {
+			webhookPolicies[p.ID] = p.TeamID
+		}
 	}
+	enabledTeams := make(map[uint]bool, len(tIDs))
 	for id := range tIDs {
-		if err := svc.authz.Authorize(ctx, &fleet.Team{ID: id}, fleet.ActionWrite); err != nil {
-			return err
+		var teamConfig fleet.TeamConfigLite
+		if id == 0 {
+			// Handle "No Team" (team ID 0) - use AppConfig authorization
+			if err := svc.authz.Authorize(ctx, &fleet.AppConfig{}, fleet.ActionWrite); err != nil {
+				return err
+			}
+			defaultConfig, err := svc.ds.DefaultTeamConfig(ctx)
+			if err != nil {
+				return err
+			}
+			teamConfig = defaultConfig.ToLite()
+		} else {
+			// Handle regular teams
+			if err := svc.authz.Authorize(ctx, &fleet.Team{ID: id}, fleet.ActionWrite); err != nil {
+				return err
+			}
+			t, err := svc.ds.TeamLite(ctx, id)
+			if err != nil {
+				return err
+			}
+			teamConfig = t.Config
 		}
-		t, err := svc.ds.Team(ctx, id)
-		if err != nil {
-			return err
-		}
-		for pID := range teamAutomationPolicies(t.Config.WebhookSettings.FailingPoliciesWebhook, t.Config.Integrations.Jira, t.Config.Integrations.Zendesk) {
-			allAutoPolicies[pID] = struct{}{}
-		}
+		enabledTeams[id] = teamPolicyAutomationsEnabled(teamConfig.WebhookSettings, teamConfig.Integrations)
 	}
 	if hasGlobal {
 		if err := svc.authz.Authorize(ctx, &fleet.AppConfig{}, fleet.ActionWrite); err != nil {
@@ -411,8 +280,9 @@ func (svc *Service) ResetAutomation(ctx context.Context, teamIDs, policyIDs []ui
 		svc.authz.SkipAuthorization(ctx)
 		return nil
 	}
-	for id := range pIDs {
-		if _, ok := allAutoPolicies[id]; !ok {
+	globalEnabled := globalPolicyAutomationsEnabled(ac.WebhookSettings, ac.Integrations)
+	for id, teamID := range webhookPolicies {
+		if (teamID == nil && !globalEnabled) || (teamID != nil && !enabledTeams[*teamID]) {
 			continue
 		}
 		if err := svc.ds.IncreasePolicyAutomationIteration(ctx, id); err != nil {
@@ -422,130 +292,160 @@ func (svc *Service) ResetAutomation(ctx context.Context, teamIDs, policyIDs []ui
 	return nil
 }
 
-func automationPolicies(wh fleet.FailingPoliciesWebhookSettings, ji []*fleet.JiraIntegration, zi []*fleet.ZendeskIntegration) map[uint]struct{} {
-	enabled := wh.Enable
-	for _, j := range ji {
-		if j.EnableFailingPolicies {
-			enabled = true
-		}
-	}
-	for _, z := range zi {
-		if z.EnableFailingPolicies {
-			enabled = true
-		}
-	}
-	pols := make(map[uint]struct{}, len(wh.PolicyIDs))
-	if !enabled {
-		return pols
-	}
-	for _, pid := range wh.PolicyIDs {
-		pols[pid] = struct{}{}
-	}
-	return pols
-}
-
-func teamAutomationPolicies(wh fleet.FailingPoliciesWebhookSettings, ji []*fleet.TeamJiraIntegration, zi []*fleet.TeamZendeskIntegration) map[uint]struct{} {
-	enabled := wh.Enable
-	for _, j := range ji {
-		if j.EnableFailingPolicies {
-			enabled = true
-		}
-	}
-	for _, z := range zi {
-		if z.EnableFailingPolicies {
-			enabled = true
-		}
-	}
-	pols := make(map[uint]struct{}, len(wh.PolicyIDs))
-	if !enabled {
-		return pols
-	}
-	for _, pid := range wh.PolicyIDs {
-		pols[pid] = struct{}{}
-	}
-	return pols
-}
-
 /////////////////////////////////////////////////////////////////////////////////
 // Apply Spec
 /////////////////////////////////////////////////////////////////////////////////
 
-type applyPolicySpecsRequest struct {
-	Specs []*fleet.PolicySpec `json:"specs"`
-}
-
-type applyPolicySpecsResponse struct {
-	Err error `json:"error,omitempty"`
-}
-
-func (r applyPolicySpecsResponse) Error() error { return r.Err }
-
 func applyPolicySpecsEndpoint(ctx context.Context, request interface{}, svc fleet.Service) (fleet.Errorer, error) {
-	req := request.(*applyPolicySpecsRequest)
+	req := request.(*fleet.ApplyPolicySpecsRequest)
 	err := svc.ApplyPolicySpecs(ctx, req.Specs)
 	if err != nil {
-		return applyPolicySpecsResponse{Err: err}, nil
+		return fleet.ApplyPolicySpecsResponse{Err: err}, nil
 	}
-	return applyPolicySpecsResponse{}, nil
+	return fleet.ApplyPolicySpecsResponse{}, nil
 }
 
 // checkPolicySpecAuthorization verifies that the user is authorized to modify the
-// policies defined in the spec.
-func (svc *Service) checkPolicySpecAuthorization(ctx context.Context, policies []*fleet.PolicySpec) error {
+// policies defined in the spec, and returns a map from team names to team IDs if successful
+func (svc *Service) checkPolicySpecAuthorization(ctx context.Context, policies []*fleet.PolicySpec) (map[string]uint, error) {
 	checkGlobalPolicyAuth := false
+	teamIDsByName := make(map[string]uint)
 	for _, policy := range policies {
-		if policy.Team != "" && policy.Team != "No team" {
+		if reason, removed := removedFleetName(policy.Team, false); removed {
+			svc.authz.SkipAuthorization(ctx)
+			return nil, fleet.NewInvalidArgumentError("specs.fleet", reason)
+		}
+		// One spelling, so that the duplicate check and the datastore's grouping by fleet name treat any letter case as one fleet.
+		if fleet.IsUnassignedFleetName(policy.Team) {
+			policy.Team = fleet.DisplayNameNoTeam
+		}
+		if policy.Team != "" && policy.Team != fleet.DisplayNameNoTeam {
 			team, err := svc.ds.TeamByName(ctx, policy.Team)
 			if err != nil {
 				// This is so that the proper HTTP status code is returned
 				svc.authz.SkipAuthorization(ctx)
-				return ctxerr.Wrap(ctx, err, "getting team by name")
+				return nil, ctxerr.Wrap(ctx, err, "getting team by name")
 			}
 			if err := svc.authz.Authorize(ctx, &fleet.Policy{
 				PolicyData: fleet.PolicyData{
 					TeamID: &team.ID,
 				},
 			}, fleet.ActionWrite); err != nil {
-				return err
+				return nil, err
 			}
+
+			teamIDsByName[policy.Team] = team.ID
 		} else {
 			checkGlobalPolicyAuth = true
 		}
 	}
 	if checkGlobalPolicyAuth {
 		if err := svc.authz.Authorize(ctx, &fleet.Policy{}, fleet.ActionWrite); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return teamIDsByName, nil
 }
 
 func (svc *Service) ApplyPolicySpecs(ctx context.Context, policies []*fleet.PolicySpec) error {
 	// Check authorization first.
-	if err := svc.checkPolicySpecAuthorization(ctx, policies); err != nil {
+	teamIDsByName, err := svc.checkPolicySpecAuthorization(ctx, policies)
+	if err != nil {
 		return err
+	}
+
+	vc, ok := viewer.FromContext(ctx)
+	if !ok {
+		return errors.New("user must be authenticated to apply policies")
 	}
 
 	// After the authorization check, check the policy fields.
 	for _, policy := range policies {
+		if policy.Type == "" {
+			policy.Type = fleet.PolicyTypeDynamic
+		}
+
+		if policy.Team == "" && policy.ConditionalAccessEnabled {
+			return ctxerr.Wrap(ctx, &fleet.BadRequestError{
+				Message: fmt.Sprintf("policy spec payload verification: %s", errPolicyAllFleetsForConditionalAccess),
+			})
+		}
+
+		if policy.Team == "" && policy.ContinuousAutomationsEnabled {
+			return ctxerr.Wrap(ctx, &fleet.BadRequestError{
+				Message: fmt.Sprintf("policy spec payload verification: %s", errPolicyAllFleetsForContinuousAutomations),
+			})
+		}
+
+		if policy.Team == "" && policy.ProfileUUID != nil && *policy.ProfileUUID != "" {
+			return ctxerr.Wrap(ctx, &fleet.BadRequestError{
+				Message: fmt.Sprintf("policy spec payload verification: %s", errPolicyAllFleetsForProfiles),
+			})
+		}
+
+		if policy.Team == "" && policy.ScriptID != nil && *policy.ScriptID != 0 {
+			return ctxerr.Wrap(ctx, &fleet.BadRequestError{
+				Message: fmt.Sprintf("policy spec payload verification: %s", errPolicyAllFleetsForScripts),
+			})
+		}
+
+		if policy.Team == "" && policy.SoftwareTitleID != nil && *policy.SoftwareTitleID != 0 {
+			return ctxerr.Wrap(ctx, &fleet.BadRequestError{
+				Message: fmt.Sprintf("policy spec payload verification: %s", errPolicyAllFleetsForSoftware),
+			})
+		}
+
 		if err := policy.Verify(); err != nil {
 			return ctxerr.Wrap(ctx, &fleet.BadRequestError{
 				Message: fmt.Sprintf("policy spec payload verification: %s", err),
 			})
 		}
 
+		if err := checkPolicyAutomations(policySpecTeamID(policy, teamIDsByName), nil, policy.Automations()); err != nil {
+			return ctxerr.Wrap(ctx, &fleet.BadRequestError{
+				Message: fmt.Sprintf("policy spec payload verification: policy %q: %s", policy.Name, err),
+			})
+		}
+
+		if (len(policy.LabelsIncludeAll) > 0 || len(policy.LabelsExcludeAll) > 0 || len(policy.LabelsIncludeAny) > 0 || len(policy.LabelsExcludeAny) > 0) && !license.IsPremium(ctx) {
+			return fleet.ErrMissingLicense
+		}
+
+		// ContinuousAutomationsEnabled is premium-only.
+		if policy.ContinuousAutomationsEnabled && !license.IsPremium(ctx) {
+			return fleet.ErrMissingLicense
+		}
+
+		// PatchWhenClosed is premium-only.
+		if policy.PatchWhenClosed && !license.IsPremium(ctx) {
+			return fleet.ErrMissingLicense
+		}
+
+		// NotifyBeforePatching and PatchDeadline are premium-only.
+		if (policy.NotifyBeforePatching || policy.PatchDeadline) && !license.IsPremium(ctx) {
+			return fleet.ErrMissingLicense
+		}
+
+		if policy.ProfileUUID != nil && !license.IsPremium(ctx) {
+			return fleet.ErrMissingLicense
+		}
+
 		// Make sure any applied labels exist.
-		labels := policy.LabelsIncludeAny
-		labels = append(labels, policy.LabelsExcludeAny...)
+		labels := slices.Concat(policy.LabelsIncludeAny, policy.LabelsIncludeAll, policy.LabelsExcludeAny, policy.LabelsExcludeAll)
 		if len(labels) > 0 {
-			labelsMap, err := svc.ds.LabelsByName(ctx, labels)
+			var teamID *uint       // ensure labels specified exist and are global or on the same team as the policy
+			if policy.Team != "" { // if we get 0 as team ID, we'll pull only global labels, which is fine
+				teamID = ptr.Uint(teamIDsByName[policy.Team])
+			}
+
+			labelsMap, err := svc.ds.LabelsByName(ctx, labels, fleet.TeamFilter{User: vc.User, TeamID: teamID})
 			if err != nil {
 				return ctxerr.Wrap(ctx, err, "getting labels by name")
 			}
 			for _, label := range labels {
 				if _, ok := labelsMap[label]; !ok {
 					return ctxerr.Wrap(ctx, &fleet.BadRequestError{
-						Message: fmt.Sprintf("label %q does not exist", label),
+						Message: fmt.Sprintf("label %q does not exist, or cannot be applied to this policy", label),
 					})
 				}
 			}
@@ -560,19 +460,21 @@ func (svc *Service) ApplyPolicySpecs(ctx context.Context, policies []*fleet.Poli
 		})
 	}
 
-	vc, ok := viewer.FromContext(ctx)
-	if !ok {
-		return errors.New("user must be authenticated to apply policies")
-	}
 	if !license.IsPremium(ctx) {
 		for i := range policies {
 			policies[i].Critical = false
+			policies[i].Hidden = false
 		}
+	}
+
+	if err := svc.authorizeWebhookOrTicketSpecChanges(ctx, policies, teamIDsByName); err != nil {
+		return err
 	}
 
 	if err := svc.ds.ApplyPolicySpecs(ctx, vc.UserID(), policies); err != nil {
 		return ctxerr.Wrap(ctx, err, "applying policy specs")
 	}
+	svc.TriggerPolicyMembershipCleanup(ctx)
 	// Note: Issue #4191 proposes that we move to SQL transactions for actions so that we can
 	// rollback an action in the event of an error writing the associated activity
 	if err := svc.NewActivity(
@@ -591,24 +493,10 @@ func (svc *Service) ApplyPolicySpecs(ctx context.Context, policies []*fleet.Poli
 // Autofill
 /////////////////////////////////////////////////////////////////////////////////
 
-type autofillPoliciesRequest struct {
-	SQL string `json:"sql"`
-}
-
-type autofillPoliciesResponse struct {
-	Description string `json:"description"`
-	Resolution  string `json:"resolution"`
-	Err         error  `json:"error,omitempty"`
-}
-
-func (a autofillPoliciesResponse) Error() error {
-	return a.Err
-}
-
 func autofillPoliciesEndpoint(ctx context.Context, request interface{}, svc fleet.Service) (fleet.Errorer, error) {
-	req := request.(*autofillPoliciesRequest)
+	req := request.(*fleet.AutofillPoliciesRequest)
 	description, resolution, err := svc.AutofillPolicySql(ctx, req.SQL)
-	return autofillPoliciesResponse{Description: description, Resolution: resolution, Err: err}, nil
+	return fleet.AutofillPoliciesResponse{Description: description, Resolution: resolution, Err: err}, nil
 }
 
 // Exposing external URL and timeout for testing purposes
@@ -684,6 +572,9 @@ func (svc *Service) AutofillPolicySql(ctx context.Context, sql string) (descript
 	if sql == "" {
 		return "", "", ctxerr.Wrap(ctx, &fleet.BadRequestError{Message: "'sql' cannot be empty"})
 	}
+	if appConfig.AIProvider.Configured() {
+		return svc.interpretPolicyWithAIProvider(ctx, appConfig.AIProvider, sql)
+	}
 
 	// Using a timeout smaller than the Fleet server's WriteTimeout
 	client := fleethttp.NewClient(fleethttp.WithTimeout(getHumanInterpretationFromOsquerySqlTimeout))
@@ -738,14 +629,44 @@ func (svc *Service) AutofillPolicySql(ctx context.Context, sql string) (descript
 			},
 		)
 	}
+	return truncatePolicyAutofill(result["risks"]), truncatePolicyAutofill(result["whatWillProbablyHappenDuringMaintenance"]), nil
+}
+
+// truncatePolicyAutofill cuts an autofilled policy field to what the policies table holds.
+func truncatePolicyAutofill(text string) string {
 	const maxLength = 1<<16 - 1
-	descriptionTrimmed := result["risks"]
-	if len(descriptionTrimmed) > maxLength {
-		descriptionTrimmed = descriptionTrimmed[:maxLength]
+	if len(text) > maxLength {
+		return text[:maxLength]
 	}
-	resolutionTrimmed := result["whatWillProbablyHappenDuringMaintenance"]
-	if len(resolutionTrimmed) > maxLength {
-		resolutionTrimmed = resolutionTrimmed[:maxLength]
+	return text
+}
+
+// interpretPolicyWithAIProvider autofills a policy with the customer's AI provider.  A timeout or an answer Fleet
+// can't use fails as policy autofill with fleetdm.com does.
+func (svc *Service) interpretPolicyWithAIProvider(ctx context.Context, settings fleet.AIProviderSettings, sql string) (string, string, error) {
+	callCtx, cancel := context.WithTimeout(ctx, getHumanInterpretationFromOsquerySqlTimeout)
+	defer cancel()
+	generator, err := svc.aiProfileGenerator(callCtx, settings, fleet.AutofillPolicyErrorMessage)
+	if err != nil {
+		return "", "", err
 	}
-	return descriptionTrimmed, resolutionTrimmed, nil
+	risks, resolution, err := generator.InterpretPolicy(callCtx, sql)
+	switch {
+	case err == nil:
+		return truncatePolicyAutofill(risks), truncatePolicyAutofill(resolution), nil
+	case errors.Is(ctx.Err(), context.Canceled):
+		return "", "", ctxerr.Wrap(ctx, ctx.Err(), "policy autofill canceled")
+	case callCtx.Err() != nil, errors.Is(err, context.DeadlineExceeded):
+		return "", "", ctxerr.Wrap(ctx, AutofillError{
+			Message:     "the AI provider timed out getting a human interpretation of osquery sql",
+			InternalErr: err,
+		})
+	}
+	if reason := aiProviderFailureReason(err); reason != "" {
+		return "", "", aiProviderFailure(ctx, fleet.AutofillPolicyErrorMessage, reason, err)
+	}
+	return "", "", ctxerr.Wrap(ctx, AutofillError{
+		Message:     "error reading the AI provider's human interpretation of osquery sql",
+		InternalErr: err,
+	})
 }

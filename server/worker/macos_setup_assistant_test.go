@@ -6,34 +6,35 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/fleetdm/fleet/v4/server/datastore/mysql"
+	"github.com/fleetdm/fleet/v4/server/datastore/mysql/mysqltest"
 	"github.com/fleetdm/fleet/v4/server/fleet"
 	apple_mdm "github.com/fleetdm/fleet/v4/server/mdm/apple"
 	nanodep_client "github.com/fleetdm/fleet/v4/server/mdm/nanodep/client"
 	"github.com/fleetdm/fleet/v4/server/mdm/nanodep/godep"
 	"github.com/fleetdm/fleet/v4/server/ptr"
-	kitlog "github.com/go-kit/log"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestMacosSetupAssistant(t *testing.T) {
 	ctx := context.Background()
-	ds := mysql.CreateMySQLDS(t)
+	ds := mysqltest.CreateMySQLDS(t)
 	// call TruncateTables immediately as some DB migrations may create jobs
-	mysql.TruncateTables(t, ds)
+	mysqltest.TruncateTables(t, ds)
 
 	org1Name := "org1"
 	org2Name := "org2"
 
-	mysql.SetTestABMAssets(t, ds, "fleet")
-	tok := mysql.CreateAndSetABMToken(t, ds, org1Name)
-	tok2 := mysql.CreateAndSetABMToken(t, ds, org2Name)
+	mysqltest.SetTestABMAssets(t, ds, "fleet")
+	tok := mysqltest.CreateAndSetABMToken(t, ds, org1Name)
+	tok2 := mysqltest.CreateAndSetABMToken(t, ds, org2Name)
 
 	// create a couple hosts for no team, team 1 and team 2 (none for team 3)
 	hosts := make([]*fleet.Host, 6)
@@ -53,7 +54,7 @@ func TestMacosSetupAssistant(t *testing.T) {
 			tokID = tok2.ID
 		}
 
-		err = ds.UpsertMDMAppleHostDEPAssignments(ctx, []fleet.Host{*h}, tokID)
+		err = ds.UpsertMDMAppleHostDEPAssignments(ctx, []fleet.Host{*h}, tokID, make(map[uint]time.Time))
 		require.NoError(t, err)
 		hosts[i] = h
 		t.Logf("host [%d]: %s - %s - %d", i, h.UUID, h.HardwareSerial, tokID)
@@ -68,12 +69,12 @@ func TestMacosSetupAssistant(t *testing.T) {
 	require.NoError(t, err)
 
 	// hosts[0, 1] are no-team, hosts[2, 3] are team1, hosts[4, 5] are team2
-	err = ds.AddHostsToTeam(ctx, &tm1.ID, []uint{hosts[2].ID, hosts[3].ID})
+	err = ds.AddHostsToTeam(ctx, fleet.NewAddHostsToTeamParams(&tm1.ID, []uint{hosts[2].ID, hosts[3].ID}))
 	require.NoError(t, err)
-	err = ds.AddHostsToTeam(ctx, &tm2.ID, []uint{hosts[4].ID, hosts[5].ID})
+	err = ds.AddHostsToTeam(ctx, fleet.NewAddHostsToTeamParams(&tm2.ID, []uint{hosts[4].ID, hosts[5].ID}))
 	require.NoError(t, err)
 
-	logger := kitlog.NewNopLogger()
+	logger := slog.New(slog.DiscardHandler)
 	depStorage, err := ds.NewMDMAppleDEPStorage()
 	require.NoError(t, err)
 	macosJob := &MacosSetupAssistant{
@@ -314,7 +315,7 @@ func TestMacosSetupAssistant(t *testing.T) {
 	}, serialsToProfile)
 
 	// move hosts[2,4] to team 3, delete team 2
-	err = ds.AddHostsToTeam(ctx, &tm3.ID, []uint{hosts[2].ID, hosts[4].ID})
+	err = ds.AddHostsToTeam(ctx, fleet.NewAddHostsToTeamParams(&tm3.ID, []uint{hosts[2].ID, hosts[4].ID}))
 	require.NoError(t, err)
 	err = ds.DeleteTeam(ctx, tm2.ID)
 	require.NoError(t, err)
@@ -400,4 +401,126 @@ func TestMacosSetupAssistant(t *testing.T) {
 		"serial-4": "team3",
 		"serial-5": "no-team", // became a no-team host when team2 got deleted
 	}, serialsToProfile)
+}
+
+func TestMacosSetupAssistantAppleTV(t *testing.T) {
+	ctx := context.Background()
+	ds := mysqltest.CreateMySQLDS(t)
+	mysqltest.TruncateTables(t, ds)
+
+	const orgName = "org1"
+	mysqltest.SetTestABMAssets(t, ds, "fleet")
+	tok := mysqltest.CreateAndSetABMToken(t, ds, orgName)
+
+	appCfg, err := ds.AppConfig(ctx)
+	require.NoError(t, err)
+	appCfg.ServerSettings.ServerURL = "https://fleet.example.com"
+	require.NoError(t, ds.SaveAppConfig(ctx, appCfg))
+
+	euaTeam, err := ds.NewTeam(ctx, &fleet.Team{
+		Name:   "eua",
+		Config: fleet.TeamConfig{MDM: fleet.TeamMDM{MacOSSetup: fleet.MacOSSetup{EnableEndUserAuthentication: true}}},
+	})
+	require.NoError(t, err)
+
+	var hostIDs []uint
+	var tvHostID uint
+	for _, serial := range []string{"mac1", "tv1"} {
+		h, err := ds.NewHost(ctx, &fleet.Host{
+			Hostname:       serial,
+			OsqueryHostID:  new("osquery-" + serial),
+			NodeKey:        new("nodekey-" + serial),
+			UUID:           "uuid-" + serial,
+			Platform:       "darwin",
+			HardwareSerial: serial,
+		})
+		require.NoError(t, err)
+		require.NoError(t, ds.UpsertMDMAppleHostDEPAssignments(ctx, []fleet.Host{*h}, tok.ID, make(map[uint]time.Time)))
+		hostIDs = append(hostIDs, h.ID)
+		if serial == "tv1" {
+			tvHostID = h.ID
+		}
+	}
+	require.NoError(t, ds.SetHostDEPAssignmentsDeviceFamily(ctx, tok.ID, fleet.DEPDeviceFamilyAppleTV, []string{"tv1"}))
+	require.NoError(t, ds.AddHostsToTeam(ctx, fleet.NewAddHostsToTeamParams(&euaTeam.ID, hostIDs)))
+
+	logger := slog.New(slog.DiscardHandler)
+	depStorage, err := ds.NewMDMAppleDEPStorage()
+	require.NoError(t, err)
+
+	// the profile uuid is "sso" if the profile sends devices to end user authentication, "no-sso" otherwise
+	serialsToProfile := map[string]string{}
+	var definedURLs []string
+	var rejectTvOSProfile bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		encoder := json.NewEncoder(w)
+		switch r.URL.Path {
+		case "/session":
+			assert.NoError(t, encoder.Encode(map[string]string{"auth_session_token": "auth123"}))
+		case "/profile":
+			var reqProf godep.Profile
+			assert.NoError(t, json.NewDecoder(r.Body).Decode(&reqProf))
+			definedURLs = append(definedURLs, reqProf.URL)
+			if rejectTvOSProfile && reqProf.ConfigurationWebURL == "" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"code": "INVALID_PROFILE"}`))
+				return
+			}
+			profUUID := "no-sso"
+			if strings.HasSuffix(reqProf.ConfigurationWebURL, "/mdm/sso") {
+				profUUID = "sso"
+			}
+			assert.NoError(t, encoder.Encode(godep.ProfileResponse{ProfileUUID: profUUID}))
+		case "/profile/devices":
+			var reqProf godep.Profile
+			assert.NoError(t, json.NewDecoder(r.Body).Decode(&reqProf))
+			for _, d := range reqProf.Devices {
+				serialsToProfile[d] = reqProf.ProfileUUID
+			}
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	require.NoError(t, depStorage.StoreConfig(ctx, "fleet", &nanodep_client.Config{BaseURL: srv.URL}))
+	require.NoError(t, depStorage.StoreConfig(ctx, orgName, &nanodep_client.Config{BaseURL: srv.URL}))
+
+	w := NewWorker(ds, logger)
+	w.Register(&MacosSetupAssistant{
+		Datastore:  ds,
+		Log:        logger,
+		DEPService: apple_mdm.NewDEPService(ds, depStorage, logger),
+		DEPClient:  apple_mdm.NewDEPClient(depStorage, ds, logger),
+	})
+
+	transfer := func() {
+		_, err := QueueMacosSetupAssistantJob(ctx, ds, logger, MacosSetupAssistantHostsTransferred, &euaTeam.ID, "mac1", "tv1")
+		require.NoError(t, err)
+		require.NoError(t, w.ProcessJobs(ctx))
+		pending, err := ds.GetQueuedJobs(ctx, 10, time.Time{})
+		require.NoError(t, err)
+		require.Empty(t, pending)
+	}
+
+	transfer()
+	require.Equal(t, map[string]string{"mac1": "sso", "tv1": "no-sso"}, serialsToProfile)
+	require.Len(t, definedURLs, 2)
+	require.Contains(t, definedURLs, "https://fleet.example.com/mdm/sso")
+
+	// the tvOS profile is registered once and reused
+	transfer()
+	require.Equal(t, map[string]string{"mac1": "sso", "tv1": "no-sso"}, serialsToProfile)
+	require.Len(t, definedURLs, 2)
+
+	// if Apple rejects the tvOS profile, the Mac is still assigned and the Apple TV is left for the cooldown retry
+	require.NoError(t, ds.SetMDMAppleDefaultSetupAssistantProfileUUID(ctx, &euaTeam.ID, "sso-2", orgName))
+	rejectTvOSProfile = true
+	clear(serialsToProfile)
+	transfer()
+	require.Equal(t, map[string]string{"mac1": "sso-2"}, serialsToProfile)
+	tvAssignment, err := ds.GetHostDEPAssignment(ctx, tvHostID)
+	require.NoError(t, err)
+	require.NotNil(t, tvAssignment.AssignProfileResponse)
+	require.Equal(t, fleet.DEPAssignProfileResponseFailed, *tvAssignment.AssignProfileResponse)
 }

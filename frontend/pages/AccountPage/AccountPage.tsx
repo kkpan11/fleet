@@ -1,30 +1,26 @@
 import React, { useState, useContext } from "react";
 import { InjectedRouter } from "react-router";
 
-import { AppContext } from "context/app";
-import { NotificationContext } from "context/notification";
-import { IUser } from "interfaces/user";
-import usersAPI from "services/entities/users";
-import { authToken } from "utilities/local";
-import deepDifference from "utilities/deep_difference";
-import formatErrorResponse from "utilities/format_error_response";
-
 import Button from "components/buttons/Button";
-// @ts-ignore
+import CustomLink from "components/CustomLink";
 import ChangeEmailForm from "components/forms/ChangeEmailForm";
-// @ts-ignore
 import ChangePasswordForm from "components/forms/ChangePasswordForm";
-// @ts-ignore
-import Modal from "components/Modal";
-
-// @ts-ignore
+import InputFieldHiddenContent from "components/forms/fields/InputFieldHiddenContent";
 import UserSettingsForm from "components/forms/UserSettingsForm";
 import InfoBanner from "components/InfoBanner";
 import MainContent from "components/MainContent";
+// @ts-ignore
+import Modal from "components/Modal";
 import SidePanelContent from "components/SidePanelContent";
-import CustomLink from "components/CustomLink";
+import SidePanelPage from "components/SidePanelPage";
+import { notify } from "components/ToastNotification";
+import { AppContext } from "context/app";
+import { IUser } from "interfaces/user";
+import usersAPI from "services/entities/users";
+import authToken from "utilities/auth_token";
+import deepDifference from "utilities/deep_difference";
+import formatErrorResponse from "utilities/format_error_response";
 
-import InputFieldHiddenContent from "components/forms/fields/InputFieldHiddenContent";
 import AccountSidePanel from "./AccountSidePanel";
 import { getErrorMessage } from "./helpers";
 
@@ -36,7 +32,6 @@ interface IAccountPageProps {
 
 const AccountPage = ({ router }: IAccountPageProps): JSX.Element | null => {
   const { config, currentUser } = useContext(AppContext);
-  const { renderFlash } = useContext(NotificationContext);
 
   const [pendingEmail, setPendingEmail] = useState("");
   const [showEmailModal, setShowEmailModal] = useState(false);
@@ -63,6 +58,9 @@ const AccountPage = ({ router }: IAccountPageProps): JSX.Element | null => {
   const onToggleEmailModal = (updated = {}) => {
     setShowEmailModal(!showEmailModal);
     setUpdatedUser(updated);
+    // Drop stale server errors so a reopen doesn't replay a previous attempt's
+    // toast through the form hook's serverErrors effect.
+    setErrors({});
     return false;
   };
 
@@ -76,7 +74,7 @@ const AccountPage = ({ router }: IAccountPageProps): JSX.Element | null => {
     return false;
   };
 
-  const handleSubmit = async (formData: any) => {
+  const handleSubmit = async (formData: Partial<IUser>) => {
     if (!currentUser) {
       return false;
     }
@@ -99,16 +97,24 @@ const AccountPage = ({ router }: IAccountPageProps): JSX.Element | null => {
         setPendingEmail(updated.email);
       }
 
-      renderFlash("success", accountUpdatedFlashMessage);
+      notify.success(accountUpdatedFlashMessage);
       return true;
     } catch (response) {
       const errorObject = formatErrorResponse(response);
-      setErrors(errorObject);
-      renderFlash(
-        "error",
+      // formatErrorResponse always includes `base` and `http_status`; the forms
+      // only want inline, field-keyed messages, so strip the globals before
+      // passing them through (the toast below already covers the global error).
+      const {
+        base: _base,
+        http_status: _httpStatus,
+        ...fieldErrors
+      } = errorObject;
+      setErrors(fieldErrors);
+      notify.error(
         errorObject.base.includes("already exists")
           ? "A user with this email address already exists."
-          : "Could not edit user. Please try again."
+          : "Could not edit user. Please try again.",
+        { response }
       );
 
       setShowEmailModal(false);
@@ -116,22 +122,28 @@ const AccountPage = ({ router }: IAccountPageProps): JSX.Element | null => {
     }
   };
 
-  const handleSubmitPasswordForm = async (formData: any) => {
+  const handleSubmitPasswordForm = async (formData: {
+    old_password: string;
+    new_password: string;
+  }) => {
     try {
       await usersAPI.changePassword(formData);
-      renderFlash("success", "Password changed successfully");
+      notify.success("Password changed successfully");
       setShowPasswordModal(false);
     } catch (e) {
-      renderFlash("error", getErrorMessage(e));
+      notify.error(getErrorMessage(e), { response: e });
     }
   };
 
   const renderEmailModal = () => {
-    const emailSubmit = (formData: any) => {
+    // Return the promise so useFormValidation can track in-flight state and
+    // disable the password field + Submit button until the request resolves.
+    const emailSubmit = (formData: Partial<IUser>) =>
       handleSubmit(formData).then((r?: boolean) => {
-        return r ? onToggleEmailModal() : false;
+        if (r) {
+          onToggleEmailModal();
+        }
       });
-    };
 
     if (!showEmailModal) {
       return false;
@@ -140,7 +152,7 @@ const AccountPage = ({ router }: IAccountPageProps): JSX.Element | null => {
     return (
       <Modal title="Confirm email update" onExit={onToggleEmailModal}>
         <ChangeEmailForm
-          formData={updatedUser}
+          defaultData={updatedUser}
           handleSubmit={emailSubmit}
           onCancel={onToggleEmailModal}
           serverErrors={errors}
@@ -176,39 +188,38 @@ const AccountPage = ({ router }: IAccountPageProps): JSX.Element | null => {
         onExit={onToggleApiTokenModal}
         onEnter={onToggleApiTokenModal}
       >
-        <>
-          <InfoBanner>
-            <p>
-              <strong>This token expires.</strong> If you want an API key for a
-              permanent integration, create an&nbsp;
+        <InfoBanner>
+          <p>
+            <strong>This token expires.</strong> If you want an API key for a
+            permanent integration, create an&nbsp;
+            <CustomLink
+              url="https://fleetdm.com/docs/using-fleet/fleetctl-cli?utm_medium=fleetui&utm_campaign=get-api-token#using-fleetctl-with-an-api-only-user"
+              text="API-only user"
+              newTab
+              variant="banner-link"
+            />
+            &nbsp;instead.
+          </p>
+        </InfoBanner>
+        <InputFieldHiddenContent
+          value={authToken.get() || ""}
+          helpText={
+            <>
+              This token is intended for SSO users to authenticate in the
+              fleetctl CLI. It expires based on the{" "}
               <CustomLink
-                url="https://fleetdm.com/docs/using-fleet/fleetctl-cli?utm_medium=fleetui&utm_campaign=get-api-token#using-fleetctl-with-an-api-only-user"
-                text="API-only user"
+                url="https://fleetdm.com/docs/deploying/configuration?utm_medium=fleetui&utm_campaign=get-api-token#session-duration"
+                text="session duration configuration"
                 newTab
               />
-              &nbsp;instead.
-            </p>
-          </InfoBanner>
-          <InputFieldHiddenContent
-            value={authToken() || ""}
-            helpText={
-              <>
-                This token is intended for SSO users to authenticate in the
-                fleetctl CLI. It expires based on the{" "}
-                <CustomLink
-                  url="https://fleetdm.com/docs/deploying/configuration?utm_medium=fleetui&utm_campaign=get-api-token#session-duration"
-                  text="session duration configuration"
-                  newTab
-                />
-              </>
-            }
-          />
-          <div className="modal-cta-wrap">
-            <Button onClick={onToggleApiTokenModal} type="button">
-              Done
-            </Button>
-          </div>
-        </>
+            </>
+          }
+        />
+        <div className="modal-cta-wrap">
+          <Button onClick={onToggleApiTokenModal} type="button">
+            Close
+          </Button>
+        </div>
       </Modal>
     );
   };
@@ -218,33 +229,39 @@ const AccountPage = ({ router }: IAccountPageProps): JSX.Element | null => {
   }
 
   return (
-    <>
-      <MainContent className={baseClass}>
-        <>
-          <div className={`${baseClass}__manage`}>
-            <h1>My account</h1>
-            <UserSettingsForm
-              formData={currentUser}
-              handleSubmit={handleSubmit}
-              onCancel={onCancel}
-              pendingEmail={pendingEmail}
-              serverErrors={errors}
-              smtpConfigured={config?.smtp_settings?.configured || false}
-            />
-          </div>
-          {renderEmailModal()}
-          {renderPasswordModal()}
-          {renderApiTokenModal()}
-        </>
-      </MainContent>
-      <SidePanelContent>
-        <AccountSidePanel
-          currentUser={currentUser}
-          onChangePassword={onShowPasswordModal}
-          onGetApiToken={onShowApiTokenModal}
-        />
-      </SidePanelContent>
-    </>
+    <SidePanelPage>
+      <>
+        <MainContent className={baseClass}>
+          <>
+            <div className={`${baseClass}__manage`}>
+              <h1>My account</h1>
+              <UserSettingsForm
+                defaultData={{
+                  email: currentUser.email,
+                  name: currentUser.name,
+                  position: currentUser.position,
+                }}
+                handleSubmit={handleSubmit}
+                onCancel={onCancel}
+                pendingEmail={pendingEmail}
+                serverErrors={errors}
+                smtpConfigured={config?.smtp_settings?.configured || false}
+              />
+            </div>
+            {renderEmailModal()}
+            {renderPasswordModal()}
+            {renderApiTokenModal()}
+          </>
+        </MainContent>
+        <SidePanelContent>
+          <AccountSidePanel
+            currentUser={currentUser}
+            onChangePassword={onShowPasswordModal}
+            onGetApiToken={onShowApiTokenModal}
+          />
+        </SidePanelContent>
+      </>
+    </SidePanelPage>
   );
 };
 

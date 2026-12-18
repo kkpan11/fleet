@@ -1,18 +1,22 @@
-import React, { useState, useEffect } from "react";
 import yaml from "js-yaml";
-import paths from "router/paths";
-import { constructErrorString, agentOptionsToYaml } from "utilities/yaml";
-import { EMPTY_AGENT_OPTIONS } from "utilities/constants";
+import React, { useState } from "react";
+import { useDebouncedCallback } from "use-debounce";
 
 import Button from "components/buttons/Button";
-// @ts-ignore
-import validateYaml from "components/forms/validators/validate_yaml";
+import CustomLink from "components/CustomLink";
+import { validateYaml } from "components/forms/validators";
+import GitOpsModeTooltipWrapper from "components/GitOpsModeTooltipWrapper";
 import InfoBanner from "components/InfoBanner/InfoBanner";
+import PageDescription from "components/PageDescription";
 // @ts-ignore
 import YamlAce from "components/YamlAce";
-import CustomLink from "components/CustomLink";
-import SectionHeader from "components/SectionHeader";
-import GitOpsModeTooltipWrapper from "components/GitOpsModeTooltipWrapper";
+import SettingsSection from "pages/admin/components/SettingsSection";
+import paths from "router/paths";
+import {
+  EMPTY_AGENT_OPTIONS,
+  FLEET_GUIDES_BASE_LINK,
+} from "utilities/constants";
+import { constructErrorString, agentOptionsToYaml } from "utilities/yaml";
 
 import { IAppConfigFormProps } from "../constants";
 
@@ -34,7 +38,7 @@ const Agents = ({
 }: IAppConfigFormProps): JSX.Element => {
   const gitOpsModeEnabled = appConfig.gitops.gitops_mode_enabled;
 
-  const { ADMIN_TEAMS } = paths;
+  const { ADMIN_FLEETS } = paths;
 
   const [formData, setFormData] = useState<IAgentOptionsFormData>({
     agentOptions: agentOptionsToYaml(appConfig.agent_options),
@@ -43,33 +47,42 @@ const Agents = ({
 
   const { agentOptions } = formData;
 
-  const handleAgentOptionsChange = (value: string) => {
-    setFormData({ ...formData, agentOptions: value });
-  };
-
-  const validateForm = () => {
+  const runYamlValidation = (value?: string): IAgentOptionsFormErrors => {
     const errors: IAgentOptionsFormErrors = {};
-
-    if (agentOptions) {
-      const { error: yamlError, valid: yamlValid } = validateYaml(agentOptions);
+    if (value) {
+      const { error: yamlError, isValid: yamlValid } = validateYaml(value);
       if (!yamlValid) {
         errors.agent_options = constructErrorString(yamlError);
       }
     }
-
-    setFormErrors(errors);
+    return errors;
   };
 
-  // onChange basic yaml validation only
-  useEffect(() => {
-    validateForm();
-  }, [agentOptions]);
+  // 3s pause after the last keystroke surfaces the error without flashing
+  // mid-token. Submit still validates immediately.
+  const debounceValidate = useDebouncedCallback((value: string) => {
+    setFormErrors(runYamlValidation(value));
+  }, 3000);
+
+  const handleAgentOptionsChange = (value: string) => {
+    setFormData({ ...formData, agentOptions: value });
+    if (formErrors.agent_options) {
+      setFormErrors({});
+    }
+    debounceValidate(value);
+  };
 
   const onFormSubmit = (evt: React.MouseEvent<HTMLFormElement>) => {
     evt.preventDefault();
 
+    const errors = runYamlValidation(agentOptions);
+    if (Object.keys(errors).length > 0) {
+      setFormErrors(errors);
+      return;
+    }
+
     // Formatting of API not UI and allows empty agent options
-    const formDataToSubmit: any = agentOptions
+    const formDataToSubmit: any = agentOptions?.trim()
       ? {
           agent_options: yaml.load(agentOptions),
         }
@@ -79,10 +92,10 @@ const Agents = ({
   };
 
   return (
-    <div className={baseClass}>
-      <div className={`${baseClass}__section`}>
-        <SectionHeader title="Agent options" />
-        <form onSubmit={onFormSubmit} autoComplete="off">
+    <SettingsSection title="Agent options">
+      <PageDescription
+        variant="right-panel"
+        content={
           <p className={`${baseClass}__section-description`}>
             Agent options configure Fleet&apos;s agent (fleetd). When you update
             agent options, they will be applied the next time a host checks in
@@ -94,47 +107,51 @@ const Agents = ({
               multiline
             />
           </p>
-          {isPremiumTier ? (
-            <InfoBanner>
-              These options are not applied to hosts on a team. To update agent
-              options for hosts on a team, head to the&nbsp;
-              <a href={ADMIN_TEAMS}>Teams page</a>&nbsp;and select a team.
-            </InfoBanner>
-          ) : (
-            <InfoBanner>
-              Want some hosts to have different options?&nbsp;
-              <CustomLink
-                url="https://fleetdm.com/docs/using-fleet/teams"
-                text="Learn more about teams"
-                newTab
-              />
-            </InfoBanner>
+        }
+      />
+      <form onSubmit={onFormSubmit} autoComplete="off">
+        {isPremiumTier ? (
+          <InfoBanner>
+            <div>
+              These options are not applied to hosts in a fleet. To update agent
+              options for hosts in a fleet, head to the&nbsp;
+              <CustomLink url={ADMIN_FLEETS} text="Fleets page" />.
+            </div>
+          </InfoBanner>
+        ) : (
+          <InfoBanner>
+            Want some hosts to have different options?&nbsp;
+            <CustomLink
+              url={`${FLEET_GUIDES_BASE_LINK}/fleets`}
+              text="Learn more about fleets"
+              newTab
+              variant="banner-link"
+            />
+          </InfoBanner>
+        )}
+        <YamlAce
+          onChange={handleAgentOptionsChange}
+          name="agentOptions"
+          value={agentOptions}
+          parseTarget
+          error={formErrors.agent_options}
+          label="YAML"
+          disabled={gitOpsModeEnabled}
+        />
+        <GitOpsModeTooltipWrapper
+          renderChildren={(disableChildren) => (
+            <Button
+              type="submit"
+              disabled={disableChildren || isUpdatingSettings}
+              className="button-wrap"
+              isLoading={isUpdatingSettings}
+            >
+              Save
+            </Button>
           )}
-          <YamlAce
-            onChange={handleAgentOptionsChange}
-            name="agentOptions"
-            value={agentOptions}
-            parseTarget
-            error={formErrors.agent_options}
-            label="YAML"
-            disabled={gitOpsModeEnabled}
-          />
-          <GitOpsModeTooltipWrapper
-            tipOffset={-8}
-            renderChildren={(disableChildren) => (
-              <Button
-                type="submit"
-                disabled={Object.keys(formErrors).length > 0 || disableChildren}
-                className="button-wrap"
-                isLoading={isUpdatingSettings}
-              >
-                Save
-              </Button>
-            )}
-          />
-        </form>
-      </div>
-    </div>
+        />
+      </form>
+    </SettingsSection>
   );
 };
 

@@ -62,8 +62,8 @@ func ExtractPEMetadata(tfr *fleet.TempFileReader) (*InstallerMetadata, error) {
 		productVersion := strings.TrimSpace(e["ProductVersion"])
 		if productName != "" {
 			productName = strings.TrimSpace(productName)
-			if productName == "7-Zip" {
-				// This may be a 7-Zip self-extracting archive.
+			if productName == "7-Zip" || productName == "InstallAnywhere" {
+				// This may be a 7-Zip or InstallAnywhere self-extracting archive.
 				sfxName = productName
 				sfxVersion = productVersion
 				continue
@@ -98,6 +98,11 @@ var exeSpecialCases = map[string]func(*InstallerMetadata, []map[string]string) *
 		if meta.Version != "" {
 			meta.Name = meta.Name + " " + meta.Version
 		}
+		return meta
+	},
+	// The Inno Setup script sets AppName=Pritunl but UninstallDisplayName=Pritunl Client.
+	"Pritunl": func(meta *InstallerMetadata, _ []map[string]string) *InstallerMetadata {
+		meta.Name = "Pritunl Client"
 		return meta
 	},
 }

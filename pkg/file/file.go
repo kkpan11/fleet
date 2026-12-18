@@ -5,11 +5,14 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
@@ -19,10 +22,15 @@ import (
 	"github.com/fleetdm/fleet/v4/orbit/pkg/constant"
 	"github.com/fleetdm/fleet/v4/pkg/secure"
 	"github.com/fleetdm/fleet/v4/server/fleet"
+	"github.com/rs/zerolog"
 )
 
-var ErrUnsupportedType = errors.New("unsupported file type")
-var ErrInvalidTarball = errors.New("not a valid .tar.gz archive")
+var (
+	ErrUnsupportedType = errors.New("unsupported file type")
+	ErrInvalidTarball  = errors.New("not a valid .tar.gz archive")
+	// ErrInvalidInstaller marks malformed installer content so callers can report a bad upload.
+	ErrInvalidInstaller = errors.New("invalid installer")
+)
 
 type InstallerMetadata struct {
 	Name             string
@@ -31,6 +39,10 @@ type InstallerMetadata struct {
 	SHASum           []byte
 	Extension        string
 	PackageIDs       []string
+	UpgradeCode      string
+	// Platforms is set when the extension doesn't decide the platform: an .ipa
+	// is either an iOS and iPadOS app or a tvOS app.
+	Platforms []fleet.InstallableDevicePlatform
 }
 
 // ExtractInstallerMetadata extracts the software name and version from the
@@ -58,6 +70,8 @@ func ExtractInstallerMetadata(tfr *fleet.TempFileReader) (*InstallerMetadata, er
 		meta, err = ExtractXARMetadata(tfr)
 	case "msi":
 		meta, err = ExtractMSIMetadata(tfr)
+	case "ipa":
+		meta, err = ExtractZIPMetadata(tfr)
 	case "tar.gz":
 		meta, err = ValidateTarball(tfr)
 		if err != nil {
@@ -89,6 +103,11 @@ func typeFromBytes(br *bufio.Reader) (string, error) {
 	// will capture standalone gz files but will fail on tar read attempt, so good enough
 	case hasPrefix(br, []byte{0x1f, 0x8b}):
 		return "tar.gz", nil
+	case hasPrefix(br, []byte{0x50, 0x4B, 0x03, 0x04}):
+		// These magic bytes are the same for any file based on zip (ipa, msix, etc.)
+		// so additional data needs to be checked. Ideally we should return zip and later
+		// attempt to return a more accurate extension.
+		return "ipa", nil
 	case hasPrefix(br, []byte("MZ")):
 		if blob, _ := br.Peek(0x3e); len(blob) == 0x3e {
 			reloc := binary.LittleEndian.Uint16(blob[0x3c:0x3e])
@@ -204,7 +223,7 @@ func ExtractFilenameFromURLPath(p string, defaultExtension string) string {
 // a package. destDir should be provided by the code rather than user input to
 // avoid directory traversal attacks. maxFileSize indicates how large we want
 // to allow the max file size to be when decompressing, as a zip bomb mitigation.
-func ExtractTarGz(path string, destDir string, maxFileSize int64) error {
+func ExtractTarGz(path string, destDir string, maxFileSize int64, logger zerolog.Logger) error {
 	tarGzFile, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("open %q: %w", path, err)
@@ -245,6 +264,11 @@ func ExtractTarGz(path string, destDir string, maxFileSize int64) error {
 			}
 		case tar.TypeReg:
 			err := func() error {
+				// Make sure parent directory exists
+				if err := os.MkdirAll(filepath.Dir(targetPath), constant.DefaultDirMode); err != nil {
+					return fmt.Errorf("ensure parent dir exists %q: %w", header.Name, err)
+				}
+
 				outFile, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY, header.FileInfo().Mode())
 				if err != nil {
 					return fmt.Errorf("failed to create %q: %w", header.Name, err)
@@ -276,7 +300,61 @@ func ExtractTarGz(path string, destDir string, maxFileSize int64) error {
 				return err
 			}
 		default:
-			return fmt.Errorf("unknown flag type %q: %d", header.Name, header.Typeflag)
+			logger.Warn().Msgf("skipping unknown tar header flag type %d: %q", header.Typeflag, header.Name)
 		}
 	}
+}
+
+func SHA256FromTempFileReader(tfr *fleet.TempFileReader) (string, error) {
+	h := sha256.New()
+	if _, err := io.Copy(h, tfr); err != nil {
+		return "", err
+	}
+
+	hashString := hex.EncodeToString(h.Sum(nil))
+
+	if err := tfr.Rewind(); err != nil {
+		return "", err
+	}
+
+	return hashString, nil
+}
+
+// Caps on how many decompressed bytes of one archive member are read into
+// memory. The upload limit only bounds the compressed size, so without these a
+// small, highly compressible installer can expand to gigabytes. They are vars
+// so tests can lower them.
+var (
+	// maxPlistSize also bounds plist nesting depth: howett.net/plist recurses
+	// without a limit and a deeply nested plist overflows the stack, which
+	// can't be recovered.
+	maxPlistSize int64 = 256 << 10
+	// maxMetadataMemberSize applies to xar Distribution and PackageInfo and
+	// the deb control file. xml.Unmarshal turns each short element into a much
+	// larger struct, so a 16 MiB member of empty elements costs about 770 MiB.
+	maxMetadataMemberSize int64 = 2 << 20
+	// maxXARTOCSize bounds the same amplification for empty <file/> entries:
+	// 16 MiB of them costs about 254 MiB.
+	maxXARTOCSize int64 = 4 << 20
+)
+
+var errMemberTooLarge = fmt.Errorf("%w: archive member exceeds size limit", ErrInvalidInstaller)
+
+// limitReader errors once more than limit bytes have been read, unlike
+// io.LimitReader which silently truncates. Pass the error to asMemberTooLarge.
+func limitReader(r io.Reader, limit int64) io.Reader {
+	return http.MaxBytesReader(nil, io.NopCloser(r), limit)
+}
+
+// asMemberTooLarge turns the overflow error from limitReader into errMemberTooLarge.
+func asMemberTooLarge(err error) error {
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		return errMemberTooLarge
+	}
+	return err
+}
+
+func readAllLimited(r io.Reader, limit int64) ([]byte, error) {
+	b, err := io.ReadAll(limitReader(r, limit))
+	return b, asMemberTooLarge(err)
 }

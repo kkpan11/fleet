@@ -1,15 +1,21 @@
-import { IHost } from "interfaces/host";
-import { IHostMdmProfile } from "interfaces/mdm";
 import { pick } from "lodash";
 
-import { normalizeEmptyValues } from "utilities/helpers";
-import { HOST_SUMMARY_DATA } from "utilities/constants";
-import { IGetHostSoftwareResponse } from "services/entities/hosts";
+import {
+  GeometryType,
+  IHost,
+  IHostEndUser,
+  IGeoLocation,
+  LocationSource,
+} from "interfaces/host";
+import { IHostMdmProfile } from "interfaces/mdm";
 import {
   IHostAppStoreApp,
   IHostSoftware,
   IHostSoftwarePackage,
 } from "interfaces/software";
+import { IGetHostSoftwareResponse } from "services/entities/hosts";
+import { HOST_SUMMARY_DATA } from "utilities/constants";
+import { normalizeEmptyValues } from "utilities/helpers";
 
 const DEFAULT_HOST_PROFILE_MOCK: IHostMdmProfile = {
   profile_uuid: "123-abc",
@@ -18,6 +24,10 @@ const DEFAULT_HOST_PROFILE_MOCK: IHostMdmProfile = {
   platform: "darwin",
   status: "verified",
   detail: "This is verified",
+  scope: "device",
+  managed_local_account: "",
+  hidden: false,
+  self_service: false,
 };
 
 export const createMockHostMdmProfile = (
@@ -25,6 +35,8 @@ export const createMockHostMdmProfile = (
 ): IHostMdmProfile => {
   return { ...DEFAULT_HOST_PROFILE_MOCK, ...overrides };
 };
+
+export const DEFAULT_HOST_HOSTNAME = "9b20fc72a247";
 
 const DEFAULT_HOST_MOCK: IHost = {
   id: 1,
@@ -35,10 +47,12 @@ const DEFAULT_HOST_MOCK: IHost = {
   label_updated_at: "2022-01-02T12:00:00Z",
   policy_updated_at: "2022-01-02T12:00:00Z",
   last_enrolled_at: "2022-01-02T12:00:00Z",
+  last_mdm_enrolled_at: "2022-01-02T12:00:00Z",
+  last_mdm_checked_in_at: "",
   seen_time: "2022-04-06T02:11:41Z",
   refetch_requested: false,
   refetch_critical_queries_until: null,
-  hostname: "9b20fc72a247",
+  hostname: DEFAULT_HOST_HOSTNAME,
   display_name: "9b20fc72a247",
   display_text: "mock host 1",
   uuid: "09b244f8-0000-0000-b5cc-791a15f11073",
@@ -46,7 +60,8 @@ const DEFAULT_HOST_MOCK: IHost = {
   osquery_version: "4.9.0",
   orbit_version: "1.22.0",
   fleet_desktop_version: "1.22.1",
-  os_version: "Ubuntu 18.4.0",
+  os_name: "Ubuntu",
+  os_version: "18.4.0",
   build: "",
   platform_like: "debian",
   code_name: "",
@@ -59,6 +74,7 @@ const DEFAULT_HOST_MOCK: IHost = {
   cpu_logical_cores: 8,
   hardware_vendor: "",
   hardware_model: "",
+  hardware_marketing_name: "",
   hardware_version: "",
   hardware_serial: "",
   computer_name: "9b20fc72a247",
@@ -72,12 +88,13 @@ const DEFAULT_HOST_MOCK: IHost = {
         status: null,
         detail: "",
       },
+      certificates: [],
     },
-    macos_settings: {
+    apple_settings: {
       disk_encryption: null,
       action_required: null,
     },
-    macos_setup: {
+    setup_experience: {
       bootstrap_package_status: "",
       details: "",
       bootstrap_package_name: "",
@@ -91,9 +108,9 @@ const DEFAULT_HOST_MOCK: IHost = {
   distributed_interval: 10,
   config_tls_refresh: 10,
   logger_tls_period: 10,
-  team_id: null,
+  fleet_id: null,
   pack_stats: null,
-  team_name: null,
+  fleet_name: null,
   gigs_disk_space_available: 100.0,
   percent_disk_space_available: 50,
   issues: {
@@ -104,16 +121,33 @@ const DEFAULT_HOST_MOCK: IHost = {
   status: "offline",
   scripts_enabled: false,
   labels: [],
-  packs: [],
   software: [],
   users: [],
   policies: [],
   device_mapping: [],
   end_users: [],
+  conditional_access_bypassed: false,
+  dep_assigned_to_fleet: false,
+  timezone: null,
 };
 
 const createMockHost = (overrides?: Partial<IHost>): IHost => {
   return { ...DEFAULT_HOST_MOCK, ...overrides };
+};
+
+export const createMockHostGeolocation = (
+  overrides: Partial<IGeoLocation> = {}
+): IGeoLocation => {
+  return {
+    source: LocationSource.PublicIp,
+    country_iso: "US",
+    city_name: "Minneapolis",
+    geometry: {
+      type: GeometryType.Point,
+      coordinates: [44.9844, -93.2602], // [lat, lng]
+    },
+    ...overrides,
+  };
 };
 
 export const createMockHostResponse = { host: createMockHost() };
@@ -132,10 +166,11 @@ export const createMockIosHostResponse = {
   host: createMockHost({
     hostname: "Test device (iPhone)",
     display_name: "Test device (iPhone)",
-    team_id: 2,
-    team_name: "Mobile",
+    fleet_id: 2,
+    fleet_name: "Mobile",
     platform: "ios",
-    os_version: "iOS 14.7.1",
+    os_name: "iOS",
+    os_version: "14.7.1",
     hardware_serial: "C8QH6T96DPNA",
     created_at: "2024-01-01T12:00:00Z",
     updated_at: "2024-05-02T12:00:00Z",
@@ -153,13 +188,15 @@ export const createMockHostSummary = (overrides?: Partial<IHost>) => {
 
 const DEFAULT_HOST_SOFTWARE_PACKAGE_MOCK: IHostSoftwarePackage = {
   name: "mock software.app",
-  version: "1.0.0",
+  version: "1.0.0", // Used in version comparison tests
   self_service: false,
   icon_url: "https://example.com/icon.png",
   last_install: {
     install_uuid: "123-abc",
     installed_at: "2022-01-01T12:00:00Z",
   },
+  last_uninstall: null,
+  has_uninstall_script: true,
 };
 
 export const createMockHostSoftwarePackage = (
@@ -170,6 +207,7 @@ export const createMockHostSoftwarePackage = (
 
 const DEFAULT_HOST_APP_STORE_APP_MOCK: IHostAppStoreApp = {
   app_store_id: "123456789",
+  platform: "darwin",
   version: "1.0.0",
   self_service: false,
   icon_url: "https://via.placeholder.com/512",
@@ -182,30 +220,31 @@ export const createMockHostAppStoreApp = (
   return { ...DEFAULT_HOST_APP_STORE_APP_MOCK, ...overrides };
 };
 
+export const DEFAULT_INSTALLED_VERSION = {
+  version: "1.0.0", // Used in version comparison tests
+  last_opened_at: "2022-01-01T12:00:00Z",
+  vulnerabilities: ["CVE-2020-0001"],
+  installed_paths: ["/Applications/mock.app"],
+  bundle_identifier: "com.mock.software",
+  signature_information: [
+    {
+      installed_path: "/Applications/mock.app",
+      team_identifier: "12345TEAMIDENT",
+      hash_sha256: "mockhashhere",
+    },
+  ],
+};
 const DEFAULT_HOST_SOFTWARE_MOCK: IHostSoftware = {
   id: 1,
   name: "mock software.app",
-  software_package: createMockHostSoftwarePackage(),
+  display_name: "Mock Software",
+  icon_url: null,
+  package: createMockHostSoftwarePackage(),
   app_store_app: null,
   source: "apps",
   bundle_identifier: "com.test.mock",
   status: "installed",
-  installed_versions: [
-    {
-      version: "1.0.0",
-      last_opened_at: "2022-01-01T12:00:00Z",
-      vulnerabilities: ["CVE-2020-0001"],
-      installed_paths: ["/Applications/mock.app"],
-      bundle_identifier: "com.mock.software",
-      signature_information: [
-        {
-          installed_path: "/Applications/mock.app",
-          team_identifier: "12345TEAMIDENT",
-          hash_sha256: "mockhashhere",
-        },
-      ],
-    },
-  ],
+  installed_versions: [DEFAULT_INSTALLED_VERSION],
 };
 
 export const createMockHostSoftware = (
@@ -233,6 +272,21 @@ export const createMockGetHostSoftwareResponse = (
     ...DEFAULT_GET_HOST_SOFTWARE_RESPONSE_MOCK,
     ...overrides,
   };
+};
+
+export const DEFAULT_HOST_END_USER_MOCK: IHostEndUser = {
+  idp_department: "Engineering",
+  idp_info_updated_at: "2025-09-15T12:00:00Z",
+  idp_username: "jdoe",
+  idp_full_name: "John Doe",
+  idp_groups: ["GroupA", "GroupB"],
+  other_emails: [{ email: "other@example.com", source: "chrome" }],
+};
+
+export const createMockHostEndUser = (
+  overrides?: Partial<IHostEndUser>
+): IHostEndUser => {
+  return { ...DEFAULT_HOST_END_USER_MOCK, ...overrides };
 };
 
 export default createMockHost;

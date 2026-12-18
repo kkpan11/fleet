@@ -1,6 +1,7 @@
 package fleetctl
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,9 +16,11 @@ import (
 
 	"github.com/beevik/etree"
 	"github.com/fatih/color"
+	"github.com/fleetdm/fleet/v4/pkg/optjson"
 	"github.com/fleetdm/fleet/v4/pkg/rawjson"
 	"github.com/fleetdm/fleet/v4/pkg/secure"
 	"github.com/fleetdm/fleet/v4/server/fleet"
+	"github.com/fleetdm/fleet/v4/server/ptr"
 	"github.com/fleetdm/fleet/v4/server/service"
 	"github.com/ghodss/yaml"
 	kithttp "github.com/go-kit/kit/transport/http"
@@ -29,7 +32,6 @@ import (
 const (
 	yamlFlagName                = "yaml"
 	jsonFlagName                = "json"
-	withQueriesFlagName         = "with-queries"
 	expiredFlagName             = "expired"
 	includeServerConfigFlagName = "include-server-config"
 )
@@ -76,13 +78,11 @@ func jsonFlag() cli.Flag {
 	}
 }
 
-func printJSON(spec interface{}, writer io.Writer) error {
-	b, err := json.Marshal(spec)
-	if err != nil {
-		return err
+func removeDeprecatedKeysFlag() cli.Flag {
+	return &cli.BoolFlag{
+		Name:  "remove-deprecated-keys",
+		Usage: "Remove deprecated key names from YAML/JSON output, leaving only the new canonical names",
 	}
-	fmt.Fprintf(writer, "%s\n", b)
-	return nil
 }
 
 func printYaml(spec interface{}, writer io.Writer) error {
@@ -92,6 +92,24 @@ func printYaml(spec interface{}, writer io.Writer) error {
 	}
 	fmt.Fprintf(writer, "---\n%s", string(b))
 	return nil
+}
+
+// stripMismatchedLabelFields clears fields that are not meaningful for the
+// label's membership type so that exported YAML can be re-applied cleanly.
+func stripMismatchedLabelFields(label *fleet.LabelSpec) {
+	switch label.LabelMembershipType {
+	case fleet.LabelMembershipTypeManual:
+		label.Query = ""
+		label.Platform = ""
+		label.HostVitalsCriteria = nil
+	case fleet.LabelMembershipTypeDynamic:
+		label.Hosts = nil
+		label.HostVitalsCriteria = nil
+	case fleet.LabelMembershipTypeHostVitals:
+		label.Query = ""
+		label.Platform = ""
+		label.Hosts = nil
+	}
 }
 
 func printLabel(c *cli.Context, label *fleet.LabelSpec) error {
@@ -106,19 +124,9 @@ func printLabel(c *cli.Context, label *fleet.LabelSpec) error {
 
 func printQuerySpec(c *cli.Context, query *fleet.QuerySpec) error {
 	spec := specGeneric{
-		Kind:    fleet.QueryKind,
+		Kind:    fleet.ReportKind,
 		Version: fleet.ApiVersion,
 		Spec:    query,
-	}
-
-	return printSpec(c, spec)
-}
-
-func printPack(c *cli.Context, pack *fleet.PackSpec) error {
-	spec := specGeneric{
-		Kind:    fleet.PackKind,
-		Version: fleet.ApiVersion,
-		Spec:    pack,
 	}
 
 	return printSpec(c, spec)
@@ -144,7 +152,7 @@ func printHost(c *cli.Context, host *fleet.HostResponse) error {
 	return printSpec(c, spec)
 }
 
-func printHostDetail(c *cli.Context, host *service.HostDetailResponse) error {
+func printHostDetail(c *cli.Context, host *fleet.HostDetailResponse) error {
 	spec := specGeneric{
 		Kind:    fleet.HostKind,
 		Version: fleet.ApiVersion,
@@ -213,13 +221,13 @@ type UserRoles struct {
 }
 
 type TeamRole struct {
-	Team string `json:"team"`
+	Team string `json:"fleet"`
 	Role string `json:"role"`
 }
 
 type UserRole struct {
 	GlobalRole *string    `json:"global_role"`
-	Teams      []TeamRole `json:"teams"`
+	Teams      []TeamRole `json:"fleets"`
 }
 
 func usersToUserRoles(users []fleet.User) UserRoles {
@@ -250,21 +258,41 @@ func printUserRoles(c *cli.Context, users []fleet.User) error {
 	return printSpec(c, spec)
 }
 
-func printTeams(c *cli.Context, teams []fleet.Team) error {
+func printTeams(c *cli.Context, client *service.Client, teams []fleet.Team) error {
 	for _, team := range teams {
-		var teamItem interface{} = team
+		software, err := getTeamSoftwareSpec(client, team.ID)
+		if err != nil {
+			return err
+		}
+
+		var teamItem any
 		if c.Bool(yamlFlagName) {
 			teamSpec, err := fleet.TeamSpecFromTeam(&team)
 			if err != nil {
 				return err
 			}
+			teamSpec.Software = software
 			teamItem = teamSpec
+		} else {
+			team.Config.Software = software
+			teamItem = team
 		}
+		// Rename the fleet's own keys here, removing the old ones: printSpec only renames the keys it finds, and the spec key is no longer
+		// "team", whose renamed copy used to carry the new names. Delete this once the JSON tags are renamed in later PRs.
+		teamJSON, err := json.Marshal(teamItem)
+		if err != nil {
+			return err
+		}
+		var renamedTeam any
+		if err := json.Unmarshal(teamJSON, &renamedTeam); err != nil {
+			return err
+		}
+		replaceAliasKeys(renamedTeam, aliasRules, true)
 		spec := specGeneric{
-			Kind:    fleet.TeamKind,
+			Kind:    fleet.FleetKind,
 			Version: fleet.ApiVersion,
 			Spec: map[string]interface{}{
-				"team": teamItem,
+				"fleet": renamedTeam,
 			},
 		}
 
@@ -275,24 +303,202 @@ func printTeams(c *cli.Context, teams []fleet.Team) error {
 	return nil
 }
 
+// getTeamSoftwareSpec builds the software section of a team spec from the
+// authoritative software endpoints (software titles + setup experience).
+func getTeamSoftwareSpec(client *service.Client, teamID uint) (*fleet.SoftwareSpec, error) {
+	titles, err := client.ListSoftwareTitles(fmt.Sprintf("available_for_install=1&fleet_id=%d", teamID))
+	if err != nil {
+		return nil, fmt.Errorf("could not list software titles for fleet %d: %w", teamID, err)
+	}
+	if len(titles) == 0 {
+		return nil, nil
+	}
+
+	// The setup experience membership is the source of truth in the setup
+	// experience tables, exposed via the setup experience endpoint.
+	setupSoftwareByTitleID := make(map[uint]struct{})
+	setupAppsByName := make(map[string]struct{})
+	setupSoftware, err := client.GetSetupExperienceSoftware("macos,windows,linux,ios,ipados,tvos,android", teamID)
+	if err != nil {
+		return nil, fmt.Errorf("could not get setup experience software for fleet %d: %w", teamID, err)
+	}
+	for _, sw := range setupSoftware {
+		if len(sw.Packages) > 0 && sw.Packages[0].InstallDuringSetup != nil && *sw.Packages[0].InstallDuringSetup {
+			setupSoftwareByTitleID[sw.ID] = struct{}{}
+		}
+		if len(sw.AppStoreApps) > 0 && sw.AppStoreApps[0].InstallDuringSetup != nil && *sw.AppStoreApps[0].InstallDuringSetup {
+			setupAppsByName[fleet.VPPAppID{AdamID: sw.AppStoreApps[0].AppStoreID, Platform: sw.AppStoreApps[0].Platform}.String()] = struct{}{}
+		}
+	}
+
+	var (
+		packages     []fleet.SoftwarePackageSpec
+		fmas         []fleet.MaintainedAppSpec
+		appStoreApps []fleet.TeamSpecAppStoreApp
+		seenInHouse  = make(map[string]struct{})
+		fmaSlugs     = make(map[uint]string)
+	)
+
+	resolveFMASlug := func(id uint) (string, error) {
+		if slug, ok := fmaSlugs[id]; ok {
+			return slug, nil
+		}
+		app, err := client.GetFleetMaintainedApp(id)
+		if err != nil {
+			return "", fmt.Errorf("could not resolve fleet-maintained app %d: %w", id, err)
+		}
+		fmaSlugs[id] = app.Slug
+		return app.Slug, nil
+	}
+
+	for _, title := range titles {
+		// In-house (.ipa) apps can appear once per platform; only emit them once.
+		if isDuplicateInHouseApp(title, seenInHouse) {
+			continue
+		}
+
+		// Fetch the full title so we get fields not present in the list result,
+		// such as the configured labels.
+		detail, err := client.GetSoftwareTitleByID(title.ID, &teamID)
+		if err != nil {
+			return nil, fmt.Errorf("could not get software title %d for fleet %d: %w", title.ID, teamID, err)
+		}
+
+		switch {
+		case len(detail.Packages) > 0:
+			pkg := detail.Packages[0]
+			if pkg.FleetMaintainedAppID != nil {
+				slug, err := resolveFMASlug(*pkg.FleetMaintainedAppID)
+				if err != nil {
+					return nil, err
+				}
+				fmas = append(fmas, fleet.MaintainedAppSpec{
+					Slug:               slug,
+					SelfService:        pkg.SelfService,
+					LabelsIncludeAny:   scopeLabelNames(pkg.LabelsIncludeAny),
+					LabelsExcludeAny:   scopeLabelNames(pkg.LabelsExcludeAny),
+					LabelsIncludeAll:   scopeLabelNames(pkg.LabelsIncludeAll),
+					Categories:         optjson.SetSlice(pkg.Categories),
+					InstallDuringSetup: setupExperienceValue(setupSoftwareByTitleID, title.ID),
+				})
+				continue
+			}
+			packages = append(packages, fleet.SoftwarePackageSpec{
+				URL:                pkg.URL,
+				SHA256:             pkg.StorageID,
+				SelfService:        pkg.SelfService,
+				LabelsIncludeAny:   scopeLabelNames(pkg.LabelsIncludeAny),
+				LabelsExcludeAny:   scopeLabelNames(pkg.LabelsExcludeAny),
+				LabelsIncludeAll:   scopeLabelNames(pkg.LabelsIncludeAll),
+				Categories:         optjson.SetSlice(pkg.Categories),
+				InstallDuringSetup: setupExperienceValue(setupSoftwareByTitleID, title.ID),
+			})
+		case len(detail.AppStoreApps) > 0:
+			app := detail.AppStoreApps[0]
+			var installDuringSetup optjson.Bool
+			if _, ok := setupAppsByName[app.VPPAppID.String()]; ok {
+				installDuringSetup = optjson.SetBool(true)
+			}
+			appStoreAppSpec := fleet.TeamSpecAppStoreApp{
+				AppStoreID:         app.AdamID,
+				Platform:           string(app.Platform),
+				InstallDuringSetup: installDuringSetup,
+			}
+			// Output one object instead of a versions array when the app only has one version
+			if len(detail.AppStoreApps) > 1 || app.VersionName != fleet.DefaultAppStoreAppVersionName {
+				for _, version := range detail.AppStoreApps {
+					appStoreAppSpec.Versions = append(appStoreAppSpec.Versions, fleet.TeamSpecAppStoreAppVersion{
+						Name:             version.VersionName,
+						SelfService:      version.SelfService,
+						LabelsIncludeAny: scopeLabelNames(version.LabelsIncludeAny),
+						LabelsExcludeAny: scopeLabelNames(version.LabelsExcludeAny),
+						LabelsIncludeAll: scopeLabelNames(version.LabelsIncludeAll),
+						Categories:       version.Categories,
+					})
+				}
+			} else {
+				appStoreAppSpec.SelfService = app.SelfService
+				appStoreAppSpec.LabelsIncludeAny = scopeLabelNames(app.LabelsIncludeAny)
+				appStoreAppSpec.LabelsExcludeAny = scopeLabelNames(app.LabelsExcludeAny)
+				appStoreAppSpec.LabelsIncludeAll = scopeLabelNames(app.LabelsIncludeAll)
+				appStoreAppSpec.Categories = app.Categories
+			}
+			appStoreApps = append(appStoreApps, appStoreAppSpec)
+		}
+	}
+
+	if len(packages) == 0 && len(fmas) == 0 && len(appStoreApps) == 0 {
+		return nil, nil
+	}
+
+	spec := &fleet.SoftwareSpec{}
+	if len(packages) > 0 {
+		spec.Packages = optjson.SetSlice(packages)
+	}
+	if len(fmas) > 0 {
+		spec.FleetMaintainedApps = optjson.SetSlice(fmas)
+	}
+	if len(appStoreApps) > 0 {
+		spec.AppStoreApps = optjson.SetSlice(appStoreApps)
+	}
+	return spec, nil
+}
+
+// setupExperienceValue returns an optjson.Bool set to true when the given title
+// is part of the setup experience, and an unset value otherwise (so it is not
+// changed on re-apply).
+func setupExperienceValue(setupByTitleID map[uint]struct{}, titleID uint) optjson.Bool {
+	if _, ok := setupByTitleID[titleID]; ok {
+		return optjson.SetBool(true)
+	}
+	return optjson.Bool{}
+}
+
+// scopeLabelNames extracts the label names from a list of software scope labels.
+// It returns nil when there are no labels, so the field is omitted from output.
+func scopeLabelNames(labels []fleet.SoftwareScopeLabel) []string {
+	if len(labels) == 0 {
+		return nil
+	}
+	names := make([]string, len(labels))
+	for i, l := range labels {
+		names[i] = l.LabelName
+	}
+	return names
+}
+
 func printSpec(c *cli.Context, spec specGeneric) error {
-	var err error
+	// Marshal the spec value to JSON, unmarshal to a raw tree, and apply
+	// alias key renames (e.g. "teams" → "fleets") so both JSON and YAML
+	// output use the new canonical names.
+	b, err := json.Marshal(spec.Spec)
+	if err != nil {
+		return err
+	}
+	var raw any
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	replaceAliasKeys(raw, aliasRules, c.Bool("remove-deprecated-keys"))
+	spec.Spec = raw
 
 	if c.Bool(jsonFlagName) {
-		err = printJSON(spec, c.App.Writer)
-	} else {
-		err = printYaml(spec, c.App.Writer)
+		b, err := json.Marshal(spec)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(c.App.Writer, "%s\n", b)
+		return nil
 	}
-	return err
+	return printYaml(spec, c.App.Writer)
 }
 
 func getCommand() *cli.Command {
 	return &cli.Command{
 		Name:  "get",
 		Usage: "Get/list resources",
-		Subcommands: []*cli.Command{
-			getQueriesCommand(),
-			getPacksCommand(),
+		Subcommands: withLogTopicFlags([]*cli.Command{
+			getReportsCommand(),
 			getLabelsCommand(),
 			getHostsCommand(),
 			getEnrollSecretCommand(),
@@ -300,13 +506,13 @@ func getCommand() *cli.Command {
 			getCarveCommand(),
 			getCarvesCommand(),
 			getUserRolesCommand(),
-			getTeamsCommand(),
+			getFleetsCommand(),
 			getSoftwareCommand(),
 			getMDMAppleCommand(),
-			getMDMAppleBMCommand(),
+			getMDMABCommand(),
 			getMDMCommandResultsCommand(),
 			getMDMCommandsCommand(),
-		},
+		}),
 	}
 }
 
@@ -321,7 +527,8 @@ func queryToTableRow(query fleet.Query, teamName string) []string {
 		minOsqueryVersion = query.MinOsqueryVersion
 	}
 
-	scheduleInfo := fmt.Sprintf("interval: %d\nplatform: %s\nmin_osquery_version: %s\nautomations_enabled: %t\nlogging: %s\ndiscard_data: %t",
+	scheduleInfo := fmt.Sprintf(
+		"interval: %d\nplatform: %s\nmin_osquery_version: %s\nautomations_enabled: %t\nlogging: %s\ndiscard_data: %t",
 		query.Interval,
 		platform,
 		minOsqueryVersion,
@@ -332,15 +539,20 @@ func queryToTableRow(query fleet.Query, teamName string) []string {
 
 	if len(query.LabelsIncludeAny) > 0 {
 		scheduleInfo += "\nlabels_include_any:"
-
 		for _, label := range query.LabelsIncludeAny {
+			scheduleInfo += fmt.Sprintf("\n  - %s", label.LabelName)
+		}
+	}
+	if len(query.LabelsIncludeAll) > 0 {
+		scheduleInfo += "\nlabels_include_all:"
+		for _, label := range query.LabelsIncludeAll {
 			scheduleInfo += fmt.Sprintf("\n  - %s", label.LabelName)
 		}
 	}
 
 	teamNameOut := teamName
 	if teamName == "" {
-		teamNameOut = "All teams"
+		teamNameOut = "All fleets"
 	}
 
 	return []string{
@@ -352,15 +564,15 @@ func queryToTableRow(query fleet.Query, teamName string) []string {
 	}
 }
 
-func printInheritedQueriesMsg(client *service.Client, teamID *uint) error {
-	if teamID != nil {
+func printInheritedReportsMsg(client *service.Client, fleetID *uint) error {
+	if fleetID != nil {
 		globalQueries, err := client.GetQueries(nil, nil)
 		if err != nil {
-			return fmt.Errorf("could not list global queries: %w", err)
+			return fmt.Errorf("could not list global reports: %w", err)
 		}
 
 		if len(globalQueries) > 0 {
-			fmt.Printf("Not showing %d inherited queries. To see global queries, run this command without the `--team` flag.\n", len(globalQueries))
+			fmt.Printf("Not showing %d inherited reports. To see global reports, run this command without the `--fleet` flag.\n", len(globalQueries))
 		}
 		return nil
 	}
@@ -368,27 +580,32 @@ func printInheritedQueriesMsg(client *service.Client, teamID *uint) error {
 	return nil
 }
 
-func printNoQueriesFoundMsg(teamID *uint) {
-	if teamID != nil {
-		fmt.Println("No team queries found.")
+func printNoReportsFoundMsg(fleetID *uint) {
+	if fleetID != nil {
+		fmt.Println("No fleet reports found.")
 		return
 	}
-	fmt.Println("No global queries found.")
-	fmt.Println("To see team queries, run this command with the --team flag.")
+	fmt.Println("No global reports found.")
+	fmt.Println("To see fleet reports, run this command with the --fleet flag.")
 }
 
-func getQueriesCommand() *cli.Command {
+func getReportsCommand() *cli.Command {
 	return &cli.Command{
-		Name:    "queries",
-		Aliases: []string{"query", "q"},
-		Usage:   "List information about queries",
+		Name:    "reports",
+		Aliases: []string{"report", "r", "queries", "query", "q"},
+		Usage:   "List information about reports",
+		Before: func(c *cli.Context) error {
+			logDeprecatedCommandName(c, []string{"queries", "query", "q"}, "reports")
+			return nil
+		},
 		Flags: []cli.Flag{
 			&cli.UintFlag{
-				Name:  teamFlagName,
-				Usage: "filter queries by team_id (0 means global)",
+				Name:  fleetFlagName,
+				Usage: "filter reports by fleet_id (0 means global)",
 			},
 			jsonFlag(),
 			yamlFlag(),
+			removeDeprecatedKeysFlag(),
 			configFlag(),
 			contextFlag(),
 			debugFlag(),
@@ -404,17 +621,17 @@ func getQueriesCommand() *cli.Command {
 			var teamID *uint
 			var teamName string
 
-			if tid := c.Uint(teamFlagName); tid != 0 {
+			if tid := c.Uint(fleetFlagName); tid != 0 {
 				teamID = &tid
 				team, err := client.GetTeam(*teamID)
 				if err != nil {
 					var notFoundErr service.NotFoundErr
 					if errors.As(err, &notFoundErr) {
 						// Do not error out, just inform the user and 'gracefully' exit.
-						fmt.Println("Team not found.")
+						fmt.Println("Fleet not found.")
 						return nil
 					}
-					return fmt.Errorf("get team: %w", err)
+					return fmt.Errorf("get fleet: %w", err)
 				}
 				teamName = team.Name
 			}
@@ -451,8 +668,8 @@ func getQueriesCommand() *cli.Command {
 				}
 
 				if len(queries) == 0 {
-					printNoQueriesFoundMsg(teamID)
-					if err := printInheritedQueriesMsg(client, teamID); err != nil {
+					printNoReportsFoundMsg(teamID)
+					if err := printInheritedReportsMsg(client, teamID); err != nil {
 						return err
 					}
 					return nil
@@ -460,10 +677,6 @@ func getQueriesCommand() *cli.Command {
 
 				if c.Bool(yamlFlagName) || c.Bool(jsonFlagName) {
 					for _, query := range queries {
-						labelsAny := []string{}
-						for _, label := range query.LabelsIncludeAny {
-							labelsAny = append(labelsAny, label.LabelName)
-						}
 						if err := printQuerySpec(c, &fleet.QuerySpec{
 							Name:        query.Name,
 							Description: query.Description,
@@ -477,7 +690,8 @@ func getQueriesCommand() *cli.Command {
 							AutomationsEnabled: query.AutomationsEnabled,
 							Logging:            query.Logging,
 							DiscardData:        query.DiscardData,
-							LabelsIncludeAny:   labelsAny,
+							LabelsIncludeAny:   fleet.LabelIdentsToNames(query.LabelsIncludeAny),
+							LabelsIncludeAll:   fleet.LabelIdentsToNames(query.LabelsIncludeAll),
 						}); err != nil {
 							return fmt.Errorf("unable to print query: %w", err)
 						}
@@ -486,13 +700,13 @@ func getQueriesCommand() *cli.Command {
 					// Default to printing as a table
 					rows := [][]string{}
 
-					columns := []string{"name", "description", "query", "team", "schedule"}
+					columns := []string{"name", "description", "query", "fleet", "schedule"}
 					for _, query := range queries {
 						rows = append(rows, queryToTableRow(query, teamName))
 					}
 
 					printQueryTable(c, columns, rows)
-					if err := printInheritedQueriesMsg(client, teamID); err != nil {
+					if err := printInheritedReportsMsg(client, teamID); err != nil {
 						return err
 					}
 				}
@@ -535,133 +749,6 @@ func userIsObserver(user fleet.User) (bool, error) {
 	return true, nil
 }
 
-func getPacksCommand() *cli.Command {
-	return &cli.Command{
-		Name:    "packs",
-		Aliases: []string{"pack", "p"},
-		Usage:   `Retrieve 2017 "Packs" data for migration into modern osquery packs`,
-		Flags: []cli.Flag{
-			&cli.BoolFlag{
-				Name:  withQueriesFlagName,
-				Usage: "Output queries included in pack(s) too, when used alongside --yaml or --json",
-			},
-			jsonFlag(),
-			yamlFlag(),
-			configFlag(),
-			contextFlag(),
-			debugFlag(),
-		},
-		Action: func(c *cli.Context) error {
-			client, err := clientFromCLI(c)
-			if err != nil {
-				return err
-			}
-
-			name := c.Args().First()
-			shouldPrintQueries := c.Bool(withQueriesFlagName)
-			queriesToPrint := make(map[string]bool)
-
-			addQueries := func(pack *fleet.PackSpec) {
-				if shouldPrintQueries {
-					for _, q := range pack.Queries {
-						queriesToPrint[q.QueryName] = true
-					}
-				}
-			}
-
-			printQueries := func() error {
-				if !shouldPrintQueries {
-					return nil
-				}
-
-				// Get global queries (teamID==nil), because 2017 packs reference global queries.
-				queries, err := client.GetQueries(nil, nil)
-				if err != nil {
-					return fmt.Errorf("could not list queries: %w", err)
-				}
-
-				// Getting all queries then filtering is usually faster than getting
-				// one query at a time.
-				for _, query := range queries {
-					if !queriesToPrint[query.Name] {
-						continue
-					}
-
-					if err := printQuerySpec(c, &fleet.QuerySpec{
-						Name:        query.Name,
-						Description: query.Description,
-						Query:       query.Query,
-					}); err != nil {
-						return fmt.Errorf("unable to print query: %w", err)
-					}
-				}
-
-				return nil
-			}
-
-			// if name wasn't provided, list all packs
-			if name == "" {
-				packs, err := client.GetPacksSpecs()
-				if err != nil {
-					return fmt.Errorf("could not list packs: %w", err)
-				}
-
-				if c.Bool(yamlFlagName) || c.Bool(jsonFlagName) {
-					for _, pack := range packs {
-						if err := printPack(c, pack); err != nil {
-							return fmt.Errorf("unable to print pack: %w", err)
-						}
-						addQueries(pack)
-					}
-					return printQueries()
-				}
-
-				if len(packs) == 0 {
-					log(c, "No 2017 \"Packs\" found.\n")
-					return nil
-				}
-
-				data := [][]string{}
-
-				for _, pack := range packs {
-					data = append(data, []string{
-						pack.Name,
-						pack.Platform,
-						pack.Description,
-						strconv.FormatBool(pack.Disabled),
-					})
-				}
-
-				columns := []string{"name", "platform", "description", "disabled"}
-				printTable(c, columns, data)
-				log(c, fmt.Sprintf(`Found %d 2017 "Packs".
-
-Querying in Fleet is becoming more powerful. To learn more, visit:
-https://fleetdm.com/handbook/company/why-this-way#why-does-fleet-support-query-packs
-
-To retrieve "Pack" data in a portable format for upgrading, run `+"`fleetctl upgrade-packs`"+`.
-`, len(packs)))
-
-				return nil
-			}
-
-			// Name was specified
-			pack, err := client.GetPackSpec(name)
-			if err != nil {
-				return err
-			}
-
-			addQueries(pack)
-
-			if err := printPack(c, pack); err != nil {
-				return fmt.Errorf("unable to print pack: %w", err)
-			}
-
-			return printQueries()
-		},
-	}
-}
-
 func getLabelsCommand() *cli.Command {
 	return &cli.Command{
 		Name:    "labels",
@@ -670,9 +757,15 @@ func getLabelsCommand() *cli.Command {
 		Flags: []cli.Flag{
 			jsonFlag(),
 			yamlFlag(),
+			removeDeprecatedKeysFlag(),
 			configFlag(),
 			contextFlag(),
 			debugFlag(),
+			&cli.UintFlag{
+				Name:  fleetFlagName,
+				Usage: "Return labels specific to this fleet ID; default global labels only when viewing multiple labels. With a label name, look the name up among the global labels and this fleet's labels",
+				Value: 0,
+			},
 		},
 		Action: func(c *cli.Context) error {
 			client, err := clientFromCLI(c)
@@ -682,15 +775,16 @@ func getLabelsCommand() *cli.Command {
 
 			name := c.Args().First()
 
-			// if name wasn't provided, list all labels
+			// if name wasn't provided, list all labels, either globally or on a team
 			if name == "" {
-				labels, err := client.GetLabels()
+				labels, err := client.GetLabels(c.Uint(fleetFlagName))
 				if err != nil {
 					return fmt.Errorf("could not list labels: %w", err)
 				}
 
 				if c.Bool(yamlFlagName) || c.Bool(jsonFlagName) {
 					for _, label := range labels {
+						stripMismatchedLabelFields(label)
 						printLabel(c, label) //nolint:errcheck
 					}
 					return nil
@@ -720,11 +814,17 @@ func getLabelsCommand() *cli.Command {
 			}
 
 			// Label name was specified
-			label, err := client.GetLabel(name)
+			fleetID := ptr.UintOrNilIfZero(c.Uint(fleetFlagName))
+			label, err := client.GetLabel(name, fleetID)
 			if err != nil {
+				var sce kithttp.StatusCoder
+				if fleetID == nil && errors.As(err, &sce) && sce.StatusCode() == http.StatusConflict {
+					return fmt.Errorf("To get one fleet's label, run `fleetctl get label --%s <fleet ID> %q`: %w", fleetFlagName, name, err)
+				}
 				return err
 			}
 
+			stripMismatchedLabelFields(label)
 			printLabel(c, label) //nolint:errcheck
 			return nil
 		},
@@ -739,6 +839,7 @@ func getEnrollSecretCommand() *cli.Command {
 		Flags: []cli.Flag{
 			jsonFlag(),
 			yamlFlag(),
+			removeDeprecatedKeysFlag(),
 			configFlag(),
 			contextFlag(),
 			debugFlag(),
@@ -771,6 +872,7 @@ func getAppConfigCommand() *cli.Command {
 		Flags: []cli.Flag{
 			jsonFlag(),
 			yamlFlag(),
+			removeDeprecatedKeysFlag(),
 			configFlag(),
 			contextFlag(),
 			debugFlag(),
@@ -807,16 +909,17 @@ func getAppConfigCommand() *cli.Command {
 func getHostsCommand() *cli.Command {
 	return &cli.Command{
 		Name:    "hosts",
-		Aliases: []string{"host", "h"},
+		Aliases: []string{"host", "H"},
 		Usage:   "List information about hosts",
 		Flags: []cli.Flag{
 			&cli.UintFlag{
-				Name:     "team",
-				Usage:    "filter hosts by team_id",
+				Name:     fleetFlagName,
+				Usage:    "filter hosts by fleet_id",
 				Required: false,
 			},
 			jsonFlag(),
 			yamlFlag(),
+			removeDeprecatedKeysFlag(),
 			configFlag(),
 			contextFlag(),
 			debugFlag(),
@@ -826,7 +929,7 @@ func getHostsCommand() *cli.Command {
 			},
 			&cli.BoolFlag{
 				Name:  "mdm-pending",
-				Usage: "Filters hosts by hosts ordered via Apple Business Manager (ABM). These will automatically enroll to Fleet and turn on MDM when they're unboxed.",
+				Usage: "Filters hosts by hosts ordered via Apple Business (AB) or added to Windows Autopilot. These will automatically enroll to Fleet and turn on MDM when they're unboxed.",
 			},
 		},
 		Action: func(c *cli.Context) error {
@@ -840,8 +943,8 @@ func getHostsCommand() *cli.Command {
 			if identifier == "" {
 				query := url.Values{}
 				query.Set("additional_info_filters", "*")
-				if teamID := c.Uint("team"); teamID > 0 {
-					query.Set("team_id", strconv.FormatUint(uint64(teamID), 10))
+				if teamID := c.Uint(fleetFlagName); teamID > 0 {
+					query.Set("fleet_id", strconv.FormatUint(uint64(teamID), 10))
 				}
 
 				if c.Bool("mdm") || c.Bool("mdm-pending") {
@@ -1068,10 +1171,11 @@ func getUserRolesCommand() *cli.Command {
 	return &cli.Command{
 		Name:    "user_roles",
 		Aliases: []string{"user_role", "ur"},
-		Usage:   "List global and team roles for users",
+		Usage:   "List global and fleet roles for users",
 		Flags: []cli.Flag{
 			jsonFlag(),
 			yamlFlag(),
+			removeDeprecatedKeysFlag(),
 			configFlag(),
 			contextFlag(),
 			debugFlag(),
@@ -1138,37 +1242,29 @@ func printKeyValueTable(c *cli.Context, rows [][]string) {
 	table.Render()
 }
 
-func printTableWithXML(c *cli.Context, columns []string, data [][]string) {
-	table := defaultTable(c.App.Writer)
-	table.SetHeader(columns)
-	table.SetReflowDuringAutoWrap(false)
-	table.SetAutoWrapText(false)
-	table.AppendBulk(data)
-	table.Render()
-}
-
 func getTeamsJSONFlag() cli.Flag {
 	return &cli.BoolFlag{
 		Name:  jsonFlagName,
-		Usage: "Output all team information in JSON format",
+		Usage: "Output all fleet information in JSON format",
 	}
 }
 
 func getTeamsYAMLFlag() cli.Flag {
 	return &cli.BoolFlag{
 		Name:  yamlFlagName,
-		Usage: "Output team configuration in yaml format. Intended for use with \"fleetctl apply -f\"",
+		Usage: "Output fleet configuration in yaml format. Intended for use with \"fleetctl apply -f\"",
 	}
 }
 
-func getTeamsCommand() *cli.Command {
+func getFleetsCommand() *cli.Command {
 	return &cli.Command{
-		Name:    "teams",
-		Aliases: []string{"t"},
-		Usage:   "List teams",
+		Name:    "fleets",
+		Aliases: []string{"fleet", "f"},
+		Usage:   "List fleets",
 		Flags: []cli.Flag{
 			getTeamsJSONFlag(),
 			getTeamsYAMLFlag(),
+			removeDeprecatedKeysFlag(),
 			configFlag(),
 			contextFlag(),
 			debugFlag(),
@@ -1191,16 +1287,16 @@ func getTeamsCommand() *cli.Command {
 
 			teams, err := client.ListTeams(queryStr)
 			if err != nil {
-				return fmt.Errorf("could not list teams: %w", err)
+				return fmt.Errorf("could not list fleets: %w", err)
 			}
 
 			if len(teams) == 0 {
-				log(c, "No teams found")
+				log(c, "No fleets found")
 				return nil
 			}
 
 			if c.Bool(jsonFlagName) || c.Bool(yamlFlagName) {
-				err = printTeams(c, teams)
+				err = printTeams(c, client, teams)
 				if err != nil {
 					return err
 				}
@@ -1222,7 +1318,7 @@ func getTeamsCommand() *cli.Command {
 					fmt.Sprintf("%d", team.UserCount),
 				})
 			}
-			columns := []string{"Team name", "Team ID", "Host count", "User count"}
+			columns := []string{"Fleet name", "Fleet ID", "Host count", "User count"}
 			printTable(c, columns, data)
 
 			return nil
@@ -1237,15 +1333,16 @@ func getSoftwareCommand() *cli.Command {
 		Usage:   "List software titles",
 		Flags: []cli.Flag{
 			&cli.UintFlag{
-				Name:  teamFlagName,
-				Usage: "Only list software of hosts that belong to the specified team",
+				Name:  fleetFlagName,
+				Usage: "Only list software of hosts that belong to the specified fleet",
 			},
 			&cli.BoolFlag{
 				Name:  "versions",
-				Usage: "List all software versions",
+				Usage: "List software versions (up to 10,000)",
 			},
 			jsonFlag(),
 			yamlFlag(),
+			removeDeprecatedKeysFlag(),
 			configFlag(),
 			contextFlag(),
 			debugFlag(),
@@ -1262,9 +1359,9 @@ func getSoftwareCommand() *cli.Command {
 
 			query := url.Values{}
 
-			teamID := c.Uint(teamFlagName)
+			teamID := c.Uint(fleetFlagName)
 			if teamID != 0 {
-				query.Set("team_id", strconv.FormatUint(uint64(teamID), 10))
+				query.Set("fleet_id", strconv.FormatUint(uint64(teamID), 10))
 			}
 
 			if c.Bool("versions") {
@@ -1276,9 +1373,16 @@ func getSoftwareCommand() *cli.Command {
 }
 
 func printSoftwareVersions(c *cli.Context, client *service.Client, query url.Values) error {
-	software, err := client.ListSoftwareVersions(query.Encode())
+	// The request carries no pagination, so the server returns at most its
+	// maximum page size. An inventory larger than that is truncated here.
+	software, total, err := client.ListSoftwareVersions(query.Encode())
 	if err != nil {
 		return fmt.Errorf("could not list software versions: %w", err)
+	}
+	if total > len(software) {
+		fmt.Fprintf(c.App.ErrWriter,
+			"[!] Showing %d of %d software versions. To list them all, use the API's page and per_page parameters: GET /api/v1/fleet/software/versions\n",
+			len(software), total)
 	}
 
 	if len(software) == 0 {
@@ -1414,58 +1518,85 @@ func getMDMAppleCommand() *cli.Command {
 	}
 }
 
-func getMDMAppleBMCommand() *cli.Command {
+func getMDMABCommand() *cli.Command {
 	return &cli.Command{
-		Name:    "mdm-apple-bm",
-		Aliases: []string{"mdm_apple_bm"},
-		Usage:   "Show information about Apple Business Manager for automatic enrollment",
-		Flags: []cli.Flag{
-			configFlag(),
-			contextFlag(),
-			debugFlag(),
-		},
-		Action: func(c *cli.Context) error {
-			const expirationWarning = 30 * 24 * time.Hour // 30 days
-
-			client, err := clientFromCLI(c)
-			if err != nil {
-				return err
-			}
-
-			bm, err := client.GetAppleBM()
-			if err != nil {
-				var nfe service.NotFoundErr
-				if errors.As(err, &nfe) {
-					log(c, "Error: No Apple Business Manager server token found. Use `fleetctl generate mdm-apple-bm` and then `fleet serve` with `mdm` configuration to automatically enroll macOS hosts to Fleet.\n")
-					return nil
-				}
-				return fmt.Errorf("could not get Apple BM information: %w", err)
-			}
-
-			defaultTeam := bm.DefaultTeam
-			if defaultTeam == "" {
-				defaultTeam = "No team"
-			}
-			printKeyValueTable(c, [][]string{
-				{"Apple ID:", bm.AppleID},
-				{"Organization name:", bm.OrgName},
-				{"MDM server URL:", bm.MDMServerURL},
-				{"Renew date:", bm.RenewDate.Format("January 2, 2006")},
-				{"Default team:", defaultTeam},
-			})
-
-			warnDate := time.Now().Add(expirationWarning)
-			if bm.RenewDate.Before(time.Now()) {
-				// certificate is expired, print an error
-				color.New(color.FgRed).Fprintln(c.App.Writer, "\nERROR: Your Apple Business Manager (ABM) server token is expired. Laptops newly purchased via ABM will not automatically enroll in Fleet. To renew your ABM server token, follow these instructions: https://fleetdm.com/docs/using-fleet/faq#how-can-i-renew-my-apple-business-manager-server-token")
-			} else if bm.RenewDate.Before(warnDate) {
-				// certificate will soon expire, print a warning
-				color.New(color.FgYellow).Fprintln(c.App.Writer, "\nWARNING: Your Apple Business Manager (ABM) server token is less than 30 days from expiration. If it expires, laptops newly purchased via ABM will not automatically enroll in Fleet. To renew your ABM server token, follow these instructions: https://fleetdm.com/docs/using-fleet/faq#how-can-i-renew-my-apple-business-manager-server-token")
-			}
-
-			return nil
-		},
+		Name:    "mdm-ab",
+		Aliases: []string{"mdm_ab"},
+		Usage:   "Show information about Apple Business (AB) for automatic enrollment",
+		Flags:   getMDMABFlags(),
+		Action:  runGetMDMAB,
 	}
+}
+
+func getMDMABFlags() []cli.Flag {
+	return []cli.Flag{
+		configFlag(),
+		contextFlag(),
+		debugFlag(),
+	}
+}
+
+func runGetMDMAB(c *cli.Context) error {
+	const expirationWarning = 30 * 24 * time.Hour // 30 days
+
+	client, err := clientFromCLI(c)
+	if err != nil {
+		return err
+	}
+
+	tokens, err := client.ListABTokens()
+	if err != nil {
+		return fmt.Errorf("could not list AB tokens: %w", err)
+	}
+
+	if len(tokens) == 0 {
+		log(c, "Error: No Apple Business (AB) server token found. Use `fleetctl generate mdm-ab` and follow the steps to automatically enroll Apple hosts to Fleet.\n")
+		return nil
+	}
+
+	for i, token := range tokens {
+		fleetName := func(assignment fleet.ABMTokenTeam) string {
+			if assignment.ID == 0 {
+				return fleet.DisplayNameNoTeam
+			}
+			return assignment.Name
+		}
+
+		defaultTokenOutput := func(isDefaultToken bool) string {
+			if isDefaultToken {
+				return "Yes"
+			}
+			return "No"
+		}
+
+		printKeyValueTable(c, [][]string{
+			{"Organization name:", token.OrganizationName},
+			{"Apple ID:", token.AppleID},
+			{"MDM server URL:", token.MDMServerURL},
+			{"Renew date:", token.RenewAt.Format("January 2, 2006")},
+			{"Default token:", defaultTokenOutput(token.IsDefault)},
+			{"macOS fleet:", fleetName(token.MacOSTeam)},
+			{"iOS fleet:", fleetName(token.IOSTeam)},
+			{"iPadOS fleet:", fleetName(token.IPadOSTeam)},
+			{"tvOS fleet:", fleetName(token.TvOSTeam)},
+			{"BYOD fleet:", fleetName(token.BYODTeam)},
+		})
+
+		warnDate := time.Now().Add(expirationWarning)
+		if token.RenewAt.Before(time.Now()) {
+			// certificate is expired, print an error
+			color.New(color.FgRed).Fprintln(c.App.Writer, "\nERROR: Your Apple Business (AB) server token is expired. Laptops newly purchased via Apple Business will not automatically enroll in Fleet. To renew your AB server token, follow these instructions: https://fleetdm.com/docs/using-fleet/faq#how-can-i-renew-my-apple-business-manager-server-token")
+		} else if token.RenewAt.Before(warnDate) {
+			// certificate will soon expire, print a warning
+			color.New(color.FgYellow).Fprintln(c.App.Writer, "\nWARNING: Your Apple Business (AB) server token is less than 30 days from expiration. If it expires, laptops newly purchased via Apple Business will not automatically enroll in Fleet. To renew your AB server token, follow these instructions: https://fleetdm.com/docs/using-fleet/faq#how-can-i-renew-my-apple-business-manager-server-token")
+		}
+
+		if i < len(tokens)-1 {
+			fmt.Fprintln(c.App.Writer)
+		}
+	}
+
+	return nil
 }
 
 func getMDMCommandResultsCommand() *cli.Command {
@@ -1482,6 +1613,7 @@ func getMDMCommandResultsCommand() *cli.Command {
 				Usage:    "Filter MDM commands by ID.",
 				Required: true,
 			},
+			byHostIdentifier(),
 		},
 		Action: func(c *cli.Context) error {
 			client, err := clientFromCLI(c)
@@ -1494,10 +1626,10 @@ func getMDMCommandResultsCommand() *cli.Command {
 				return err
 			}
 
-			res, err := client.MDMGetCommandResults(c.String("id"))
+			res, err := client.MDMGetCommandResults(c.String("id"), c.String("host"))
 			if err != nil {
 				var nfe service.NotFoundErr
-				if errors.As(err, &nfe) {
+				if errors.As(err, &nfe) && c.String("host") == "" {
 					return errors.New("The command doesn't exist. Please provide a valid command ID. To see a list of commands that were run, run `fleetctl get mdm-commands`.")
 				}
 
@@ -1511,9 +1643,9 @@ func getMDMCommandResultsCommand() *cli.Command {
 			}
 
 			// print the results as a table
-			data := [][]string{}
+			data := []string{}
 			for _, r := range res {
-				formattedResult, err := formatXML(r.Result)
+				formattedResult, err := formatCommandOutput(r.Result)
 				// if we get an error, just log it and use the
 				// unformatted command
 				if err != nil {
@@ -1522,7 +1654,7 @@ func getMDMCommandResultsCommand() *cli.Command {
 					}
 					formattedResult = r.Result
 				}
-				formattedPayload, err := formatXML(r.Payload)
+				formattedPayload, err := formatCommandOutput(r.Payload)
 				// if we get an error, just log it and use the
 				// unformatted payload
 				if err != nil {
@@ -1535,18 +1667,32 @@ func getMDMCommandResultsCommand() *cli.Command {
 				if len(reqType) == 0 {
 					reqType = "InstallProfile"
 				}
-				data = append(data, []string{
-					r.CommandUUID,
-					r.UpdatedAt.Format(time.RFC3339),
-					reqType,
-					r.Status,
-					r.Hostname,
-					string(formattedPayload),
-					string(formattedResult),
-				})
+
+				idField := strings.Join([]string{"ID:", r.CommandUUID}, "\n")
+				timeField := strings.Join([]string{"TIME:", r.UpdatedAt.Format(time.RFC3339)}, "\n")
+				typeField := strings.Join([]string{"TYPE:", reqType}, "\n")
+				statusField := strings.Join([]string{"STATUS:", r.Status}, "\n")
+				payloadField := strings.Join([]string{"PAYLOAD:", string(formattedPayload)}, "\n")
+				resultsField := strings.Join([]string{"RESULTS:", string(formattedResult)}, "\n")
+				hostnameField := strings.Join([]string{"HOSTNAME:", r.Hostname}, "\n")
+
+				data = append(data, strings.Join([]string{
+					idField,
+					timeField,
+					typeField,
+					statusField,
+					hostnameField,
+					payloadField,
+					resultsField,
+				}, "\n\n"))
 			}
-			columns := []string{"ID", "TIME", "TYPE", "STATUS", "HOSTNAME", "PAYLOAD", "RESULTS"}
-			printTableWithXML(c, columns, data)
+
+			if len(data) == 0 {
+				fmt.Fprint(c.App.Writer, "No results received. Please check again later.\n")
+				return nil
+			}
+
+			fmt.Fprint(c.App.Writer, strings.Join(data, "\n---\n\n"))
 
 			return nil
 		},
@@ -1557,15 +1703,25 @@ func getMDMCommandsCommand() *cli.Command {
 	return &cli.Command{
 		Name:    "mdm-commands",
 		Aliases: []string{"mdm_commands"},
-		Usage:   "List information about MDM commands that were run.",
+		Usage:   "List information about MDM commands that were run on a host.",
 		Flags: []cli.Flag{
 			configFlag(),
 			contextFlag(),
 			debugFlag(),
-			byHostIdentifier(),
+			&cli.StringFlag{
+				Name:     "host",
+				Usage:    "Filter MDM commands by host specified by hostname, UUID, or serial number. (required)",
+				Required: true,
+			},
 			byMDMCommandRequestType(),
+			withMDMCommandStatusFilter(),
 		},
 		Action: func(c *cli.Context) error {
+			hostIdent := c.String("host")
+			if hostIdent == "" {
+				return errors.New("No host targeted. Please provide --host.")
+			}
+
 			client, err := clientFromCLI(c)
 			if err != nil {
 				return err
@@ -1576,10 +1732,18 @@ func getMDMCommandsCommand() *cli.Command {
 				return err
 			}
 
+			commandStatuses := []fleet.MDMCommandStatusFilter{}
+			if c.IsSet("command_status") {
+				for val := range strings.SplitSeq(c.String("command_status"), ",") {
+					commandStatuses = append(commandStatuses, fleet.MDMCommandStatusFilter(val))
+				}
+			}
+
 			opts := fleet.MDMCommandListOptions{
 				Filters: fleet.MDMCommandFilters{
-					HostIdentifier: c.String("host"),
-					RequestType:    c.String("type"),
+					HostIdentifier:  hostIdent,
+					RequestType:     c.String("type"),
+					CommandStatuses: commandStatuses,
 				},
 			}
 
@@ -1590,8 +1754,9 @@ func getMDMCommandsCommand() *cli.Command {
 				}
 				return err
 			}
-			if len(results) == 0 && opts.Filters.HostIdentifier == "" && opts.Filters.RequestType == "" {
-				log(c, "You haven't run any MDM commands. Run MDM commands with the `fleetctl mdm run-command` command.\n")
+
+			if len(results) == 0 {
+				log(c, "No MDM commands have been run on this host.\n")
 				return nil
 			}
 
@@ -1619,11 +1784,41 @@ func getMDMCommandsCommand() *cli.Command {
 	}
 }
 
+// formatCommandOutput pretty-prints an MDM command payload or result. Apple and
+// Windows commands are XML while Android commands are JSON, and the result
+// struct carries no platform, so sniff the content.
+func formatCommandOutput(in []byte) ([]byte, error) {
+	trimmed := bytes.TrimSpace(in)
+	if len(trimmed) == 0 {
+		// a command that hasn't reached a terminal state has no result yet, which
+		// is not a formatting failure worth reporting under --debug
+		return in, nil
+	}
+	if trimmed[0] == '{' || trimmed[0] == '[' {
+		return formatJSON(trimmed)
+	}
+	return formatXML(trimmed)
+}
+
 func formatXML(in []byte) ([]byte, error) {
 	doc := etree.NewDocument()
 	if err := doc.ReadFromBytes(in); err != nil {
 		return nil, err
 	}
+	// etree accepts non-XML input without error, parsing it as a bare
+	// character-data node and escaping it on write. Reject it so callers fall
+	// back to the raw bytes instead of printing mangled output.
+	if doc.Root() == nil {
+		return nil, errors.New("input is not XML")
+	}
 	doc.Indent(2)
 	return doc.WriteToBytes()
+}
+
+func formatJSON(in []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := json.Indent(&buf, in, "", "  "); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }

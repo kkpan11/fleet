@@ -24,10 +24,10 @@ module.exports = {
       isIn: [
         '1 - Unaware',
         '2 - Aware',
-        '3 - Intrigued',
-        '4 - Has use case',
-        '5 - Personally confident',
-        '6 - Has team buy-in'
+        '3 - Skeptical',
+        '4 - Enthusiastic',
+        '5 - Serious',
+        '6 - Proud'
       ]
     },
     psychologicalStageChangeReason: {
@@ -43,10 +43,26 @@ module.exports = {
       type: 'string',
       required: true,
       isIn: [
+        'Attended a call with Fleet',
+        'Event',
+        'GitHub - Stared fleetdm/fleet',
+        'GitHub - Forked fleetdm/fleet',
+        'GitHub - Contributed to fleetdm/fleet',
+        'LinkedIn - Reaction',
+        'LinkedIn - Comment',
+        'LinkedIn - Share',
+        'LinkedIn - Liked the LinkedIn company page',
+        'Prospecting - AE',
+        'Prospecting - Specialist',
+        'Prospecting - Meeting service',
+        'Website - Chat',
         'Website - Contact forms',
+        'Website - Contact forms - Demo - ICP',
+        'Website - Contact forms - Demo',
+        'Website - GitOps',
+        'Website - Newsletter',
         'Website - Sign up',
-        'Website - Waitlist',
-        'Website - swag request',
+        'Website - Swag request',
       ],
     },
     numberOfHosts: { type: 'number' },

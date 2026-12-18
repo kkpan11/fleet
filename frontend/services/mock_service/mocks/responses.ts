@@ -1,9 +1,3 @@
-/*
- * NOTE: This is an example of how to define data for your mock responses.
- * Be sure to copy this file into `../mocks` and only edit that copy!
- * Also please check the README for how to use the mock service :)
- */
-
 import { createMockIosHostResponse } from "__mocks__/hostMock";
 import { createMockPoliciesResponse } from "__mocks__/policyMock";
 
@@ -31,7 +25,8 @@ const hosts = {
       uuid: "09b244f8-0000-0000-b5cc-791a15f11073",
       platform: "ubuntu",
       osquery_version: "4.9.0",
-      os_version: "Ubuntu 18.4.0",
+      os_name: "Ubuntu",
+      os_version: "18.4.0",
       build: "",
       platform_like: "debian",
       code_name: "",
@@ -53,9 +48,9 @@ const hosts = {
       distributed_interval: 10,
       config_tls_refresh: 10,
       logger_tls_period: 10,
-      team_id: null,
+      fleet_id: null,
       pack_stats: null,
-      team_name: null,
+      fleet_name: null,
       gigs_disk_space_available: 42.11,
       percent_disk_space_available: 67,
       issues: {
@@ -81,7 +76,8 @@ const hosts = {
       uuid: "09b244f8-0000-0000-b5cc-791a15f11073",
       platform: "rhel",
       osquery_version: "4.9.0",
-      os_version: "CentOS 6.10.0",
+      os_name: "CentOS",
+      os_version: "6.10.0",
       build: "",
       platform_like: "rhel",
       code_name: "",
@@ -103,9 +99,9 @@ const hosts = {
       distributed_interval: 10,
       config_tls_refresh: 10,
       logger_tls_period: 10,
-      team_id: null,
+      fleet_id: null,
       pack_stats: null,
-      team_name: null,
+      fleet_name: null,
       gigs_disk_space_available: 42.11,
       percent_disk_space_available: 67,
       issues: {
@@ -131,7 +127,8 @@ const hosts = {
       uuid: "09b244f8-0000-0000-b5cc-791a15f11073",
       platform: "ubuntu",
       osquery_version: "4.9.0",
-      os_version: "Ubuntu 16.4.0",
+      os_name: "Ubuntu",
+      os_version: "16.4.0",
       build: "",
       platform_like: "debian",
       code_name: "",
@@ -153,9 +150,9 @@ const hosts = {
       distributed_interval: 10,
       config_tls_refresh: 10,
       logger_tls_period: 10,
-      team_id: null,
+      fleet_id: null,
       pack_stats: null,
-      team_name: null,
+      fleet_name: null,
       gigs_disk_space_available: 42.11,
       percent_disk_space_available: 67,
       issues: {
@@ -181,7 +178,8 @@ const hosts = {
       uuid: "09b244f8-0000-0000-b5cc-791a15f11073",
       platform: "rhel",
       osquery_version: "4.9.0",
-      os_version: "CentOS Linux 7.9.2009",
+      os_name: "CentOS Linux",
+      os_version: "7.9.2009",
       build: "",
       platform_like: "rhel",
       code_name: "",
@@ -203,9 +201,9 @@ const hosts = {
       distributed_interval: 10,
       config_tls_refresh: 10,
       logger_tls_period: 10,
-      team_id: null,
+      fleet_id: null,
       pack_stats: null,
-      team_name: null,
+      fleet_name: null,
       gigs_disk_space_available: 42.11,
       percent_disk_space_available: 67,
       issues: {
@@ -231,7 +229,8 @@ const hosts = {
       uuid: "09b244f8-0000-0000-b5cc-791a15f11073",
       platform: "ubuntu",
       osquery_version: "4.9.0",
-      os_version: "Ubuntu 20.4.0",
+      os_name: "Ubuntu",
+      os_version: "20.4.0",
       build: "",
       platform_like: "debian",
       code_name: "",
@@ -253,9 +252,9 @@ const hosts = {
       distributed_interval: 10,
       config_tls_refresh: 10,
       logger_tls_period: 10,
-      team_id: null,
+      fleet_id: null,
       pack_stats: null,
-      team_name: null,
+      fleet_name: null,
       gigs_disk_space_available: 42.11,
       percent_disk_space_available: 67,
       issues: {
@@ -281,7 +280,8 @@ const hosts = {
       uuid: "09b244f8-0000-0000-b5cc-791a15f11073",
       platform: "rhel",
       osquery_version: "4.9.0",
-      os_version: "CentOS Linux 8.3.2011",
+      os_name: "CentOS Linux",
+      os_version: "8.3.2011",
       build: "",
       platform_like: "rhel",
       code_name: "",
@@ -303,9 +303,9 @@ const hosts = {
       distributed_interval: 10,
       config_tls_refresh: 10,
       logger_tls_period: 10,
-      team_id: null,
+      fleet_id: null,
       pack_stats: null,
-      team_name: null,
+      fleet_name: null,
       gigs_disk_space_available: 42.11,
       percent_disk_space_available: 67,
       issues: {
@@ -384,7 +384,7 @@ const globalQueries = {
         "Test Query (every hour, 3 platforms, snapshot, no observer run, no min osversion)",
       description: "A test query",
       query: "SELECT * FROM users;",
-      team_id: null,
+      fleet_id: null,
       interval: 3600, // Every hour
       platform: "darwin,windows,linux",
       min_osquery_version: "",
@@ -395,7 +395,6 @@ const globalQueries = {
       author_name: "Test User",
       author_email: "test@example.com",
       observer_can_run: false,
-      packs: [],
       stats: {
         system_time_p50: null,
         system_time_p95: null,
@@ -412,7 +411,7 @@ const globalQueries = {
         "Test Query 2 (every 12 hours, no platforms, observers can run, min version 5.8.1, differential)",
       description: "A second test query",
       query: "SELECT * FROM osquery_info",
-      team_id: null,
+      fleet_id: null,
       interval: 43200, // Every 12 hours
       platform: "",
       min_osquery_version: "5.8.1",
@@ -423,7 +422,6 @@ const globalQueries = {
       author_name: "Test User 2",
       author_email: "test2@example.com",
       observer_can_run: true,
-      packs: [],
       stats: {
         system_time_p50: null,
         system_time_p95: null,
@@ -439,7 +437,7 @@ const globalQueries = {
       name: "Test Query 3",
       description: "A third test query (Select all from windows_crashes",
       query: "SELECT * FROM windows_crashes",
-      team_id: null,
+      fleet_id: null,
       interval: 604800, // Weekly
       platform: "",
       min_osquery_version: "",
@@ -450,7 +448,6 @@ const globalQueries = {
       author_name: "Test User 2",
       author_email: "test2@example.com",
       observer_can_run: true,
-      packs: [],
       stats: {
         system_time_p50: null,
         system_time_p95: null,
@@ -466,7 +463,7 @@ const globalQueries = {
       name: "Test Query 4 (Never runs)",
       description: "A third test query",
       query: "SELECT * FROM osquery_info",
-      team_id: 2,
+      fleet_id: 2,
       interval: 0, // Never
       platform: "",
       min_osquery_version: "",
@@ -477,7 +474,6 @@ const globalQueries = {
       author_name: "Test User 2",
       author_email: "test2@example.com",
       observer_can_run: true,
-      packs: [],
       stats: {
         system_time_p50: null,
         system_time_p95: null,
@@ -493,7 +489,7 @@ const globalQueries = {
       name: "Test Query 5 runs every 5 minutes!",
       description: "A fifth test query",
       query: "SELECT * FROM osquery_info",
-      team_id: 2,
+      fleet_id: 2,
       interval: 604800, // Every week
       platform: "windows",
       min_osquery_version: "",
@@ -504,7 +500,6 @@ const globalQueries = {
       author_name: "Test User 2",
       author_email: "test2@example.com",
       observer_can_run: true,
-      packs: [],
       stats: {
         system_time_p50: null,
         system_time_p95: null,
@@ -520,7 +515,7 @@ const globalQueries = {
       name: "Test Query 6 runs every 6 hours",
       description: "A 6th test query",
       query: "SELECT * FROM osquery_info",
-      team_id: null,
+      fleet_id: null,
       interval: 21600, // 6 hours
       platform: "",
       min_osquery_version: "",
@@ -531,7 +526,6 @@ const globalQueries = {
       author_name: "Test User",
       author_email: "test@example.com",
       observer_can_run: true,
-      packs: [],
       stats: {
         system_time_p50: null,
         system_time_p95: null,
@@ -552,7 +546,7 @@ const teamQueries = {
       name: "test specific team query 2",
       description: "",
       query: "SELECT * FROM video_info;",
-      team_id: 13,
+      fleet_id: 13,
       platform: "windows",
       min_osquery_version: "",
       automations_enabled: true,
@@ -563,7 +557,6 @@ const teamQueries = {
       author_id: 1,
       author_name: "Jacob",
       author_email: "jacob@fleetdm.com",
-      packs: [],
       stats: {
         system_time_p50: 1,
         // system_time_p95: null,
@@ -581,7 +574,7 @@ const teamQueries = {
       name: "test specific team query",
       description: "",
       query: "SELECT * FROM osquery_info;",
-      team_id: 43,
+      fleet_id: 43,
       platform: "darwin",
       min_osquery_version: "",
       automations_enabled: true,
@@ -593,7 +586,6 @@ const teamQueries = {
       author_id: 1,
       author_name: "Jacob",
       author_email: "jacob@fleetdm.com",
-      packs: [],
       stats: {
         system_time_p50: 4,
         // system_time_p95: null,
@@ -608,7 +600,7 @@ const teamQueries = {
 };
 
 const queryReport = {
-  query_id: 31,
+  report_id: 31,
   results: [
     {
       host_id: 1,
@@ -10591,14 +10583,14 @@ const queryReport = {
   ],
 };
 
-const globalQuery1 = { query: globalQueries.queries[0] };
-const globalQuery2 = { query: globalQueries.queries[1] };
-const globalQuery3 = { query: globalQueries.queries[2] };
-const globalQuery4 = { query: globalQueries.queries[4] };
-const globalQuery5 = { query: globalQueries.queries[5] };
-const globalQuery6 = { query: globalQueries.queries[6] };
-const teamQuery1 = { query: teamQueries.queries[0] };
-const teamQuery2 = { query: teamQueries.queries[1] };
+const globalQuery1 = { report: globalQueries.queries[0] };
+const globalQuery2 = { report: globalQueries.queries[1] };
+const globalQuery3 = { report: globalQueries.queries[2] };
+const globalQuery4 = { report: globalQueries.queries[4] };
+const globalQuery5 = { report: globalQueries.queries[5] };
+const globalQuery6 = { report: globalQueries.queries[6] };
+const teamQuery1 = { report: teamQueries.queries[0] };
+const teamQuery2 = { report: teamQueries.queries[1] };
 const teamPolicy1 = createMockPoliciesResponse();
 const hostDetailsiOS = createMockIosHostResponse;
 const aiAutofillPolicy = {
@@ -10606,6 +10598,65 @@ const aiAutofillPolicy = {
     "The firewall is not enabled, exposing the laptop to potential security threats such as unauthorized access, data breaches, and malware attacks.",
   resolution:
     "The maintenance will probably involve investigation of the firewall status, troubleshooting any issues found, and enabling the firewall to ensure the laptop's security.",
+};
+
+let mockVariables = new Array(39).fill(null).map((_, index) => ({
+  id: index + 1,
+  name: `SECRET_${index + 1}`,
+  created_at: new Date(Date.now() - index * 1000 * 60 * 60 * 24).toISOString(), // Created 1 day apart
+  updated_at: new Date(Date.now() - index * 1000 * 60 * 60 * 24).toISOString(), // Updated 1 day apart
+}));
+let nextVariableId = mockVariables.length + 1;
+
+const VARIABLES_PAGE_SIZE = 20;
+const variables = (url: string) => {
+  const parsedUrl = new URL(`http://example.com/${url}`);
+  const params = new URLSearchParams(parsedUrl.search);
+  const page = parseInt(params.get("page") || "0", 10);
+  const perPage = parseInt(
+    params.get("per_page") || `${VARIABLES_PAGE_SIZE}`,
+    10
+  );
+  const startIndex = (page || 0) * (perPage || VARIABLES_PAGE_SIZE);
+  const endIndex = startIndex + (perPage || VARIABLES_PAGE_SIZE);
+  const hasNextResults = endIndex < mockVariables.length;
+  const hasPreviousResults = startIndex > 0;
+  return {
+    custom_variables: [...mockVariables].slice(startIndex, endIndex),
+    meta: {
+      has_next_results: hasNextResults,
+      has_previous_results: hasPreviousResults,
+    },
+    count: mockVariables.length,
+  };
+};
+
+const addVariable = (url: string, variable?: unknown) => {
+  const { name } = (variable ?? {}) as { name?: string };
+  if (name === "DUPE") {
+    return Promise.reject({ status: 409, message: "Conflict" });
+  }
+  if (name === "ERR") {
+    return Promise.reject({ status: 500, message: "Internal Server Error" });
+  }
+
+  nextVariableId += 1;
+  mockVariables = [
+    ...mockVariables,
+    {
+      name: name ?? "",
+      id: nextVariableId,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    },
+  ];
+  return Promise.resolve({});
+};
+
+const deleteVariable = (url: string) => {
+  const variableId = parseInt(url.split("/").pop() || "0", 10);
+  mockVariables = mockVariables.filter((v) => v.id !== variableId);
+  return Promise.resolve({});
 };
 
 export default {
@@ -10626,4 +10677,7 @@ export default {
   aiAutofillPolicy,
   teamPolicy1,
   hostDetailsiOS,
+  variables,
+  addVariable,
+  deleteVariable,
 };

@@ -1,10 +1,10 @@
+import { AxiosError } from "axios";
 import React from "react";
 
 import Button from "components/buttons/Button";
-import Icon from "components/Icon";
 import DataError from "components/DataError";
-import { AxiosError } from "axios";
 import { IMdmApple } from "interfaces/mdm";
+
 import SectionCard from "../../SectionCard";
 
 const baseClass = "apple-mdm-card";
@@ -17,7 +17,7 @@ const TurnOnAppleMdmCard = ({ onClickTurnOn }: ITurnOnAppleMdmCardProps) => {
   return (
     <SectionCard
       className={baseClass}
-      header="Turn on Apple (macOS, iOS, iPadOS) MDM"
+      header="Turn on Apple (macOS, iOS, iPadOS, tvOS) MDM"
       cta={<Button onClick={onClickTurnOn}>Turn on</Button>}
     >
       Enforce settings, OS updates, disk encryption, and more.
@@ -36,13 +36,12 @@ const SeeDetailsAppleMdmCard = ({
     <SectionCard
       iconName="success"
       cta={
-        <Button onClick={onClickDetails} variant="text-icon">
-          <Icon name="pencil" />
+        <Button onClick={onClickDetails} variant="subdued" icon="pencil">
           Edit
         </Button>
       }
     >
-      Apple (macOS, iOS, iPadOS) MDM turned on.
+      Apple (macOS, iOS, iPadOS, tvOS) MDM turned on.
     </SectionCard>
   );
 };

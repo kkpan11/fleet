@@ -1,13 +1,12 @@
 import React from "react";
 
+import HeaderCell from "components/TableContainer/DataTable/HeaderCell";
+import TextCell from "components/TableContainer/DataTable/TextCell";
+import ViewAllHostsLink from "components/ViewAllHostsLink";
 import { IOperatingSystemVersion } from "interfaces/operating_system";
 
-import HeaderCell from "components/TableContainer/DataTable/HeaderCell";
-import ViewAllHostsLink from "components/ViewAllHostsLink";
-import TextCell from "components/TableContainer/DataTable/TextCell";
-
-import OSTypeCell from "../OSTypeCell";
 import { IFilteredOperatingSystemVersion } from "../CurrentVersionSection/CurrentVersionSection";
+import OSTypeCell from "../OSTypeCell";
 
 interface IOSTypeCellProps {
   row: {
@@ -39,7 +38,7 @@ export const generateTableHeaders = (teamId: number) => {
       Cell: ({ row }: IOSTypeCellProps) => (
         <OSTypeCell
           platform={row.original.platform}
-          versionName={row.original.name_only}
+          versionName={row.original.os_name}
         />
       ),
     },
@@ -47,7 +46,7 @@ export const generateTableHeaders = (teamId: number) => {
       title: "Version",
       Header: "Version",
       disableSortBy: true,
-      accessor: "version",
+      accessor: "os_version",
     },
     {
       title: "Hosts",
@@ -75,9 +74,9 @@ export const generateTableHeaders = (teamId: number) => {
             {cellProps.row.original && (
               <ViewAllHostsLink
                 queryParams={{
-                  os_name: cellProps.row.original.name_only,
-                  os_version: cellProps.row.original.version,
-                  team_id: teamId,
+                  os_name: cellProps.row.original.os_name,
+                  os_version: cellProps.row.original.os_version,
+                  fleet_id: teamId,
                 }}
                 className="os-hosts-link"
                 rowHover

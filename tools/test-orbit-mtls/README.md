@@ -66,6 +66,8 @@ docker compose -f ./tools/test-orbit-mtls/docker-compose.yml up
 
 The proxy will listen to port 8888 and use TLS client certificates for authentication.
 
+> Note: If you would like to use a public URL, see [public mTLS reverse proxy instructions](../../docs/Contributing/guides/mtls-reverse-proxy-setup.md)
+
 ## 3. Generate Orbit installers with custom flags
 
 ```sh
@@ -86,7 +88,6 @@ GENERATE_RPM=1 \
 GENERATE_MSI=1 \
 ENROLL_SECRET=OokY/M85nibwa3WjDtC091QzXqkoVCwX \
 FLEET_DESKTOP=1 \
-USE_FLEET_SERVER_CERTIFICATE=1 \
 USE_FLEET_CLIENT_CERTIFICATE=1 \
 USE_UPDATE_SERVER_CERTIFICATE=1 \
 USE_UPDATE_CLIENT_CERTIFICATE=1 \

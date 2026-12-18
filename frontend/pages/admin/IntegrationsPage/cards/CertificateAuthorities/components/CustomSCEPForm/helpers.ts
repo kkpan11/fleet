@@ -1,6 +1,7 @@
-import { ICertificatesIntegrationCustomSCEP } from "interfaces/integration";
+import { isValidURL } from "components/forms/validators";
+import { ICertificateAuthorityPartial } from "interfaces/certificates";
 
-import valid_url from "components/forms/validators/valid_url";
+import { getCANameConflictError } from "../helpers";
 
 import { ICustomSCEPFormData } from "./CustomSCEPForm";
 
@@ -29,8 +30,8 @@ type IFormValidations = Record<
 >;
 
 export const generateFormValidations = (
-  customSCEPIntegrations: ICertificatesIntegrationCustomSCEP[],
-  isEditing: boolean
+  certAuthorities: ICertificateAuthorityPartial[],
+  editingId?: number
 ) => {
   const FORM_VALIDATIONS: IFormValidations = {
     name: {
@@ -51,15 +52,15 @@ export const generateFormValidations = (
         },
         {
           name: "unique",
-          isValid: (formData: ICustomSCEPFormData) => {
-            return (
-              isEditing ||
-              customSCEPIntegrations.find(
-                (cert) => cert.name === formData.name
-              ) === undefined
-            );
-          },
-          message: "Name is already used by another custom SCEP CA.",
+          isValid: (formData: ICustomSCEPFormData) =>
+            getCANameConflictError(
+              formData.name,
+              certAuthorities,
+              editingId
+            ) === undefined,
+          message: (formData: ICustomSCEPFormData) =>
+            getCANameConflictError(formData.name, certAuthorities, editingId) ??
+            "",
         },
       ],
     },
@@ -74,9 +75,9 @@ export const generateFormValidations = (
         {
           name: "validUrl",
           isValid: (formData: ICustomSCEPFormData) => {
-            return valid_url({ url: formData.scepURL });
+            return isValidURL({ url: formData.scepURL });
           },
-          message: "Must be a valid URL.",
+          message: "Enter a valid URL",
         },
       ],
     },

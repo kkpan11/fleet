@@ -1,5 +1,5 @@
 import React from "react";
-import { FilterProps, TableInstance } from "react-table";
+import { FilterProps } from "react-table";
 
 import SearchField from "components/forms/fields/SearchField";
 
@@ -19,7 +19,7 @@ const DefaultColumnFilter = <T extends object>({ column }: FilterProps<T>) => {
         onChange={(searchString) => {
           setFilter(searchString || undefined); // Set undefined to remove the filter entirely
         }}
-        icon="filter-funnel"
+        icon="filter"
       />
     </div>
   );

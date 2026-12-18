@@ -1,25 +1,24 @@
+import classnames from "classnames";
 import React, { useContext, useState } from "react";
 import { useQuery } from "react-query";
-
-import classnames from "classnames";
-
-import { NotificationContext } from "context/notification";
-import { AppContext } from "context/app";
-import { getPathWithQueryParams } from "utilities/url";
-import scriptAPI from "services/entities/scripts";
+import { useDebouncedCallback } from "use-debounce";
 
 import Button from "components/buttons/Button";
-import CustomLink from "components/CustomLink";
 import DataError from "components/DataError";
-import Editor from "components/Editor";
+import Editor, { EditorMode } from "components/Editor";
+import GitOpsModeTooltipWrapper from "components/GitOpsModeTooltipWrapper";
 import Modal from "components/Modal";
 import ModalFooter from "components/ModalFooter";
 import Spinner from "components/Spinner";
-import paths from "router/paths";
-
+import { notify } from "components/ToastNotification";
+import { AppContext } from "context/app";
+import useGitOpsMode from "hooks/useGitOpsMode";
 import { ScriptContent } from "interfaces/script";
+import RunScriptHelpText from "pages/hosts/components/ScriptDetailsModal/RunScriptHelpText";
+import scriptAPI from "services/entities/scripts";
 import { DEFAULT_USE_QUERY_OPTIONS } from "utilities/constants";
-import { getErrorMessage } from "../ScriptUploader/helpers";
+
+import { getErrorMessage } from "../ScriptUploadModal/helpers";
 
 const baseClass = "edit-script-modal";
 
@@ -41,30 +40,28 @@ const WarningModal = ({
       title="Save changes?"
       onExit={onExit}
     >
-      <>
-        <p>
-          The changes you are making will cancel any pending script runs for{" "}
-          <b>{scriptName}</b>.<br />
-          <br />
-          If this script is currently running on a host, it will complete, but
-          results won&apos;t appear in Fleet. <br />
-          <br />
-          You cannot undo this action.
-        </p>
-        <div className="modal-cta-wrap">
-          <Button
-            type="button"
-            onClick={onSave}
-            className="save-loading"
-            isLoading={isSubmitting}
-          >
-            Save
-          </Button>
-          <Button onClick={onExit} variant="inverse">
-            Cancel
-          </Button>
-        </div>
-      </>
+      <p>
+        The changes you are making will cancel any pending script runs for{" "}
+        <b>{scriptName}</b>.<br />
+        <br />
+        If this script is currently running on a host, it will complete, but
+        results won&apos;t appear in Fleet. <br />
+        <br />
+        You cannot undo this action.
+      </p>
+      <div className="modal-cta-wrap">
+        <Button
+          type="button"
+          onClick={onSave}
+          className="save-loading"
+          isLoading={isSubmitting}
+        >
+          Save
+        </Button>
+        <Button onClick={onExit} variant="secondary">
+          Cancel
+        </Button>
+      </div>
     </Modal>
   );
 };
@@ -87,8 +84,25 @@ const EditScriptModal = ({
   scriptName,
   onExit,
 }: IEditScriptModal) => {
-  const { renderFlash } = useContext(NotificationContext);
-  const { currentTeam } = useContext(AppContext);
+  const {
+    currentTeam,
+    isGlobalAdmin,
+    isAnyTeamAdmin,
+    isGlobalMaintainer,
+    isAnyTeamMaintainer,
+    isTeamTechnician,
+    isGlobalTechnician,
+  } = useContext(AppContext);
+  const { gitOpsModeEnabled } = useGitOpsMode();
+
+  const isTechnician = !!isTeamTechnician || !!isGlobalTechnician;
+
+  const canRunScripts = !!(
+    isGlobalAdmin ||
+    isAnyTeamAdmin ||
+    isGlobalMaintainer ||
+    isAnyTeamMaintainer
+  );
 
   // Editable script content
   const [scriptFormData, setScriptFormData] = useState("");
@@ -112,15 +126,24 @@ const EditScriptModal = ({
     }
   );
 
+  // 3s pause after the last keystroke surfaces the error without flashing
+  // mid-edit. Blur and submit still validate immediately.
+  const debounceValidate = useDebouncedCallback((value: string) => {
+    setFormError(validate(value));
+  }, 3000);
+
   const onChange = (value: string) => {
     setScriptFormData(value);
-    const err = validate(value);
-    if (!err && !!formError) {
-      setFormError(validate(value));
+    if (formError) {
+      setFormError(null);
     }
+    debounceValidate(value);
   };
 
   const onBlur = () => {
+    // Blur-time validation runs now; drop the pending debounced copy so it
+    // can't fire after the user refocuses and clears the error.
+    debounceValidate.cancel();
     setFormError(validate(scriptFormData));
   };
 
@@ -139,10 +162,10 @@ const EditScriptModal = ({
     try {
       setIsSubmitting(true);
       await scriptAPI.updateScript(scriptId, scriptFormData, scriptName);
-      renderFlash("success", "Successfully saved script.");
+      notify.success("Successfully saved script.");
       onExit();
     } catch (e) {
-      renderFlash("error", getErrorMessage(e));
+      notify.error(getErrorMessage(e), { response: e });
     } finally {
       setIsSubmitting(false);
       setShowConfirmChanges(false);
@@ -164,7 +187,12 @@ const EditScriptModal = ({
     }
 
     // Set editing mode based on the file extension.
-    const mode = scriptName.match(/\.sh$/) ? "sh" : "powershell";
+    let mode: EditorMode = "sh";
+    if (scriptName.match(/\.ps1$/i)) {
+      mode = "powershell";
+    } else if (scriptName.match(/\.py$/i)) {
+      mode = "python";
+    }
 
     return (
       <>
@@ -176,44 +204,39 @@ const EditScriptModal = ({
             onBlur={onBlur}
             onChange={onChange}
             value={scriptFormData}
+            readOnly={gitOpsModeEnabled}
           />
-          <div className="form-field__help-text">
-            To run this script on a host, go to the{" "}
-            <CustomLink
-              text="Hosts"
-              url={getPathWithQueryParams(paths.MANAGE_HOSTS, {
-                team_id: currentTeam?.id,
-              })}
-            />{" "}
-            page and select a host.
-            <br />
-            To run the script across multiple hosts, add a policy automation on
-            the{" "}
-            <CustomLink
-              text="Policies"
-              url={getPathWithQueryParams(paths.MANAGE_POLICIES, {
-                team_id: currentTeam?.id,
-              })}
-            />{" "}
-            page.
-          </div>
+          <RunScriptHelpText
+            className="form-field__help-text"
+            isTechnician={isTechnician}
+            canRunScripts={canRunScripts}
+            teamId={currentTeam?.id}
+          />
         </form>
-        <ModalFooter
-          primaryButtons={
-            <>
-              <Button onClick={onExit} variant="inverse">
-                Cancel
-              </Button>
-              <Button
-                onClick={onSave}
-                isLoading={isSubmitting}
-                disabled={!!formError}
-              >
-                Save
-              </Button>
-            </>
-          }
-        />
+        {canRunScripts && (
+          <ModalFooter
+            primaryButtons={
+              <>
+                <Button onClick={onExit} variant="secondary">
+                  Cancel
+                </Button>
+                <GitOpsModeTooltipWrapper
+                  renderChildren={(gitopsEnabled) => {
+                    return (
+                      <Button
+                        onClick={onSave}
+                        isLoading={isSubmitting}
+                        disabled={gitopsEnabled || isSubmitting}
+                      >
+                        Save
+                      </Button>
+                    );
+                  }}
+                />
+              </>
+            }
+          />
+        )}
       </>
     );
   };
